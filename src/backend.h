@@ -34,6 +34,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString themeSelectionForeground READ themeSelectionForeground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString editorFont READ editorFont WRITE setEditorFont NOTIFY editorFontChanged)
     Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT)
+    Q_PROPERTY(QVariantList savedFiles READ savedFiles NOTIFY savedFilesChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -61,6 +62,7 @@ public:
     QString editorFont() const { return m_editorFont; }
     void setEditorFont(const QString &family);
     QStringList availableFonts() const;
+    QVariantList savedFiles() const;
     static QString defaultEditorFont();
     static QStringList selectableFontFamilies(const QStringList &families);
     static int countWords(const QString &text);
@@ -110,6 +112,7 @@ signals:
     void textScaleChanged();
     void themeColorsChanged();
     void editorFontChanged();
+    void savedFilesChanged();
     void saveFailed();
     void openDialogRequested();
     void saveDialogRequested(const QUrl &suggestedUrl);
@@ -149,6 +152,8 @@ private:
     void checkWatchedFile();
     void loadOmarchyTheme();
     void watchOmarchyTheme();
+    void loadSavedFiles();
+    void rememberSavedFile(const QUrl &url);
 
     QUrl m_fileUrl;
     bool m_modified = false;
@@ -194,6 +199,7 @@ private:
     QString m_themeCodeBackground;
     QString m_themeSelectionForeground;
     QString m_editorFont;
+    QStringList m_savedFiles;
     QFileSystemWatcher m_themeWatcher;
     QTimer m_themeReloadTimer;
 };

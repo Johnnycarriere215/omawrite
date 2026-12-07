@@ -11,8 +11,8 @@ Popup {
     property bool darkMode: true
     property real textScale: 1
     property color textColor: "#d0d0d0"
-    property color mutedColor: "#909191"
-    property color highlightColor: "#428bca"
+    property color mutedColor: "#8FB3AF"
+    property color highlightColor: "#00E0CF"
     property real maximumHeight: 440
 
     signal fontChosen(string family)
@@ -56,7 +56,9 @@ Popup {
 
     background: Rectangle {
         radius: 9
-        color: picker.darkMode ? "#22221f" : "#fffef2"
+        color: "#081012"
+        border.width: 1
+        border.color: "#163A37"
     }
 
     contentItem: Column {

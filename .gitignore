@@ -11,3 +11,6 @@ moc_*.cpp
 qrc_*.cpp
 .qmake.stash
 Makefile
+
+# Windows build output
+/build-win/

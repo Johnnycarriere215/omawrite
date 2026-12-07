@@ -10,6 +10,11 @@
 #include <QWindow>
 #include <QFile>
 
+#ifdef Q_OS_WIN
+#include <dwmapi.h>
+#include <windows.h>
+#endif
+
 #include "backend.h"
 #include "cli.h"
 #include "systemtheme.h"
@@ -33,7 +38,11 @@ int main(int argc, char *argv[]) {
     app.setApplicationName(QStringLiteral("omawrite"));
     app.setApplicationVersion(QStringLiteral(OMAWRITE_VERSION));
     app.setDesktopFileName(QStringLiteral("omawrite"));
+#ifdef Q_OS_WIN
+    app.setWindowIcon(QIcon(QStringLiteral(":/omawrite.ico")));
+#else
     app.setWindowIcon(QIcon::fromTheme(QStringLiteral("omawrite")));
+#endif
 
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Regular.ttf"));
     QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Italic.ttf"));
@@ -88,7 +97,18 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
-    backend.setParentWindow(qobject_cast<QWindow *>(engine.rootObjects().constFirst()));
+    QWindow *window = qobject_cast<QWindow *>(engine.rootObjects().constFirst());
+    backend.setParentWindow(window);
+
+#ifdef Q_OS_WIN
+    // Keep the native title bar dark so it belongs to the themed window.
+    if (window) {
+        HWND hwnd = reinterpret_cast<HWND>(window->winId());
+        BOOL dark = TRUE;
+        if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark))))
+            DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+    }
+#endif
 
     const QStringList args = app.arguments();
     if (args.size() > 1)

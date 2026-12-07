@@ -2,16 +2,16 @@
 
 #include <QObject>
 
-class QDBusVariant;
-
+// The Windows build uses the WorkspaceOS / Geometry Dash palette, so the
+// application is intentionally dark regardless of the system color scheme.
 class SystemTheme : public QObject {
     Q_OBJECT
 
 public:
     explicit SystemTheme(QObject *parent = nullptr);
 
-    bool darkMode() const { return m_darkMode; }
-    qreal textScale() const { return m_textScale; }
+    bool darkMode() const { return true; }
+    qreal textScale() const { return 1.0; }
 
 signals:
     void darkModeChanged(bool darkMode);
@@ -19,19 +19,4 @@ signals:
 
 public slots:
     void refresh();
-
-private slots:
-    void handlePortalSettingChanged(const QString &nameSpace, const QString &key,
-                                    const QDBusVariant &value);
-
-private:
-    bool detectDarkMode() const;
-    bool portalDarkMode(bool *known) const;
-    bool qtDarkMode(bool *known) const;
-    void setDarkMode(bool darkMode);
-    qreal detectTextScale() const;
-    void setTextScale(qreal textScale);
-
-    bool m_darkMode = true;
-    qreal m_textScale = 1.0;
 };

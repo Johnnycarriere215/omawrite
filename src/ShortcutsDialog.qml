@@ -58,8 +58,8 @@ Dialog {
     Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.65) }
 
     background: Rectangle {
-        color: root.darkMode ? "#181818" : "#fbfbfb"
-        border.color: root.darkMode ? "#343434" : "#d8d8d8"
+        color: "#081012"
+        border.color: "#163A37"
         border.width: 1
         radius: 0
     }

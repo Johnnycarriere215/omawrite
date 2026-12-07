@@ -18,7 +18,10 @@ ApplicationWindow {
     readonly property bool darkMode: backend.darkMode
     readonly property color pageColor: backend.themeBackground
     readonly property color textColor: backend.themeForeground
-    readonly property color mutedColor: darkMode ? "#909191" : "#aeb1b5"
+    readonly property color mutedColor: darkMode ? "#8FB3AF" : "#aeb1b5"
+    readonly property color panelColor: "#081012"
+    readonly property color borderColor: "#163A37"
+    readonly property color faintColor: "#5F7E7B"
     readonly property color selectionFill: backend.themeSelection
     readonly property color selectionTextColor: backend.themeSelectionForeground
     // The desktop's text size knob (GNOME's text-scaling-factor, which
@@ -28,12 +31,13 @@ ApplicationWindow {
     readonly property real textScale: backend.textScale
     readonly property int editorFontPixelSize: scaledSize(20)
     readonly property int footerHeight: scaledSize(32)
+    readonly property int sidebarWidth: 214
     // Never wider than the Flickable's viewport, whatever the floor asks for:
     // a tiling compositor can resize the window below its minimum width.
     readonly property int editorWidth: Math.min(
         Math.round(writerFontMetrics.averageCharacterWidth * 65),
-        Math.max(360, width - Math.round(writerFontMetrics.averageCharacterWidth * 20)),
-        Math.max(0, width - 48))
+        Math.max(360, width - sidebarWidth - Math.round(writerFontMetrics.averageCharacterWidth * 20)),
+        Math.max(0, width - sidebarWidth - 48))
     property bool closeConfirmed: false
     property bool searchOpen: false
     property bool searchUpdating: false
@@ -404,10 +408,49 @@ ApplicationWindow {
     Item {
         anchors.fill: parent
 
+        Rectangle {
+            anchors.fill: parent
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#07110F" }
+                GradientStop { position: 0.45; color: win.pageColor }
+                GradientStop { position: 1.0; color: "#040708" }
+            }
+        }
+
+        // A single cyan hairline, like the top edge of the WorkspaceOS bar.
+        Rectangle {
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: 1
+            color: backend.themeAccent
+            opacity: 0.45
+        }
+
+        SavedFilesSidebar {
+            id: savedFilesSidebar
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            width: win.sidebarWidth
+            files: backend.savedFiles
+            textScale: win.textScale
+            textColor: win.textColor
+            mutedColor: win.mutedColor
+            panelColor: win.panelColor
+            borderColor: win.borderColor
+            accentColor: backend.themeAccent
+            onFileActivated: function(fileUrl) { win.requestOpen(fileUrl); }
+            onOpenRequested: backend.openDialog()
+        }
+
         Flickable {
             id: editorFlick
             objectName: "editorScroll"
-            anchors.fill: parent
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.left: savedFilesSidebar.right
+            anchors.right: parent.right
             anchors.leftMargin: 24
             anchors.rightMargin: 24
             // Inset the scrolling area by the footer strip at both ends, so
@@ -659,7 +702,7 @@ ApplicationWindow {
                 renderType: Screen.devicePixelRatio % 1 === 0 ? TextEdit.NativeRendering : TextEdit.QtRendering
                 cursorDelegate: Rectangle {
                     width: 1
-                    color: win.textColor
+                    color: backend.themeAccent
                 }
                 onCursorRectangleChanged: editorFlick.ensureCursorVisible()
                 onCursorPositionChanged: backend.setCaretPosition(cursorPosition)
@@ -1052,12 +1095,12 @@ ApplicationWindow {
 
         Row {
             id: footerStatus
-            anchors.left: parent.left
+            anchors.left: savedFilesSidebar.right
             anchors.bottom: parent.bottom
             anchors.leftMargin: 12
             anchors.bottomMargin: 10
             spacing: 12
-            opacity: 0.55
+            opacity: 0.75
 
             FooterIconButton {
                 objectName: "saveButton"
@@ -1134,7 +1177,7 @@ ApplicationWindow {
 
         Pane {
             anchors.top: parent.top
-            anchors.left: parent.left
+            anchors.left: savedFilesSidebar.right
             anchors.right: parent.right
             anchors.topMargin: 12
             anchors.leftMargin: 12
@@ -1155,7 +1198,9 @@ ApplicationWindow {
 
             background: Rectangle {
                 radius: 9
-                color: win.darkMode ? "#22221f" : "#fffef2"
+                color: win.panelColor
+                border.width: 1
+                border.color: win.borderColor
             }
 
             RowLayout {
@@ -1283,7 +1328,7 @@ ApplicationWindow {
                 Rectangle {
                     Layout.preferredWidth: 1
                     Layout.preferredHeight: 34
-                    color: win.darkMode ? "#6f6f62" : "#d5d56e"
+                    color: win.borderColor
                 }
 
                 SearchIconButton {

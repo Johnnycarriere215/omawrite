@@ -6,8 +6,8 @@ Button {
 
     property bool primary: false
     property bool darkMode: true
-    property color labelColor: primary ? "#ffffff" : "#d0d0d0"
-    property color activeColor: "#428bca"
+    property color labelColor: primary ? "#04100F" : "#E8F8F5"
+    property color activeColor: "#00E0CF"
     property real textScale: 1
     property string formattedText: ""
 
@@ -34,16 +34,18 @@ Button {
         implicitHeight: 34
         radius: 0
         color: control.primary
-            ? (control.down ? "#347ab3" : control.hovered ? "#4b96d0" : control.activeColor)
+            ? (control.down ? Qt.darker(control.activeColor, 1.18)
+                            : control.hovered ? Qt.lighter(control.activeColor, 1.12)
+                                              : control.activeColor)
             : control.down
-                ? (control.darkMode ? "#2a2a2a" : "#dedede")
+                ? "#081012"
                 : control.hovered
-                    ? (control.darkMode ? "#242424" : "#eeeeee")
-                    : (control.darkMode ? "#202020" : "#f6f6f6")
+                    ? "#122427"
+                    : "#0D1A1C"
         border.color: control.activeFocus
-            ? (control.darkMode ? "#eeeeee" : "#222324")
+            ? control.activeColor
             : control.primary
-                ? "#367eb7"
-                : (control.darkMode ? "#424242" : "#c8c8c8")
+                ? Qt.darker(control.activeColor, 1.25)
+                : "#163A37"
     }
 }

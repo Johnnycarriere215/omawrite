@@ -54,6 +54,7 @@ constexpr qreal textZoomSteps[] = {0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.
 constexpr int textZoomStepCount = int(std::size(textZoomSteps));
 
 const QString editorFontSetting = QStringLiteral("editor/font");
+const QString savedFilesSetting = QStringLiteral("library/savedFiles");
 
 // Noto ships a separate family per script, which buries every other font in
 // the picker. Offer only the core Latin families; the rest still serve as
@@ -133,6 +134,8 @@ Backend::Backend(QObject *parent) : QObject(parent) {
     m_editorFont = !savedFont.isEmpty() && QFontDatabase::hasFamily(savedFont)
         ? savedFont
         : defaultEditorFont();
+
+    loadSavedFiles();
 
     const QString stateDirectory = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(stateDirectory);
@@ -214,6 +217,64 @@ QString Backend::fileName() const {
 
     const QString name = m_fileUrl.fileName();
     return name.isEmpty() ? QStringLiteral("Untitled.md") : name;
+}
+
+QVariantList Backend::savedFiles() const {
+    QVariantList files;
+    const QString currentPath = m_fileUrl.isLocalFile()
+        ? QFileInfo(m_fileUrl.toLocalFile()).absoluteFilePath() : QString();
+
+    for (const QString &path : m_savedFiles) {
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isFile())
+            continue;
+
+        QVariantMap entry;
+        entry.insert(QStringLiteral("name"), info.fileName());
+        entry.insert(QStringLiteral("folder"), QDir::toNativeSeparators(info.absolutePath()));
+        entry.insert(QStringLiteral("path"), QDir::toNativeSeparators(info.absoluteFilePath()));
+        entry.insert(QStringLiteral("url"), QUrl::fromLocalFile(info.absoluteFilePath()).toString());
+        entry.insert(QStringLiteral("current"), !currentPath.isEmpty()
+                                              && info.absoluteFilePath() == currentPath);
+        files.append(entry);
+    }
+
+    return files;
+}
+
+void Backend::loadSavedFiles() {
+    m_savedFiles.clear();
+    const QStringList stored = QSettings().value(savedFilesSetting).toStringList();
+    for (const QString &path : stored) {
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isFile())
+            continue;
+
+        QString normalized = info.canonicalFilePath();
+        if (normalized.isEmpty())
+            normalized = info.absoluteFilePath();
+        if (!m_savedFiles.contains(normalized))
+            m_savedFiles.append(normalized);
+    }
+}
+
+void Backend::rememberSavedFile(const QUrl &url) {
+    if (!url.isLocalFile())
+        return;
+
+    const QFileInfo info(url.toLocalFile());
+    QString path = info.canonicalFilePath();
+    if (path.isEmpty())
+        path = info.absoluteFilePath();
+    if (path.isEmpty())
+        return;
+
+    if (m_savedFiles.value(0) != path) {
+        m_savedFiles.removeAll(path);
+        m_savedFiles.prepend(path);
+        QSettings().setValue(savedFilesSetting, m_savedFiles);
+    }
+    emit savedFilesChanged();
 }
 
 void Backend::setDarkMode(bool darkMode) {
@@ -322,6 +383,7 @@ void Backend::open(const QUrl &url) {
     setKnownFileContents(contents, true);
     m_autoSaveSuspended = false;
     setFileUrl(url);
+    rememberSavedFile(url);
     watchCurrentFile();
     setModified(false);
     if (savesUnchanged(raw)) {
@@ -817,6 +879,7 @@ void Backend::setFileUrl(const QUrl &url) {
 
     m_fileUrl = url;
     emit fileUrlChanged();
+    emit savedFilesChanged();
 }
 
 void Backend::setModified(bool modified) {
@@ -873,6 +936,7 @@ void Backend::saveTo(const QUrl &url) {
     m_autoSaveSuspended = false;
     m_autoSaveTimer.stop();
     setFileUrl(url);
+    rememberSavedFile(url);
     watchCurrentFile();
     QSettings().setValue(lastSaveDirectorySetting,
                          QFileInfo(url.toLocalFile()).absolutePath());
@@ -1066,6 +1130,37 @@ QString Backend::tomlValue(const QString &text) {
 }
 
 void Backend::loadOmarchyTheme() {
+#ifdef Q_OS_WIN
+    const bool wasDark = m_darkMode;
+    const QStringList previousColors{m_themeBackground, m_themeForeground, m_themeAccent,
+                                     m_themeSelection, m_themeSelectionForeground,
+                                     m_themeCodeBackground};
+
+    // WorkspaceOS bar / Geometry Dash wallpaper palette. Keep the writing page
+    // near-black so the cyan accent and teal hairlines carry the theme without
+    // competing with the document.
+    m_darkMode = true;
+    m_themeBackground = QStringLiteral("#05080A");
+    m_themeForeground = QStringLiteral("#E8F8F5");
+    m_themeAccent = QStringLiteral("#00E0CF");
+    m_themeSelection = QStringLiteral("#4000E0CF");
+    m_themeSelectionForeground = QStringLiteral("#F2FFFD");
+    m_themeCodeBackground = QStringLiteral("#081012");
+
+    if (m_highlighter) {
+        m_highlighter->setTheme(m_darkMode, m_themeBackground, m_themeForeground,
+                                m_themeAccent, m_themeCodeBackground);
+    }
+
+    if (m_darkMode != wasDark)
+        emit darkModeChanged();
+    const QStringList colors{m_themeBackground, m_themeForeground, m_themeAccent,
+                             m_themeSelection, m_themeSelectionForeground,
+                             m_themeCodeBackground};
+    if (colors != previousColors)
+        emit themeColorsChanged();
+    return;
+#else
     const QString colorsPath = QDir::homePath()
         + QStringLiteral("/.local/state/omarchy/current/theme/colors.toml");
     QString themeMode;
@@ -1178,6 +1273,7 @@ void Backend::loadOmarchyTheme() {
                              m_themeCodeBackground};
     if (colors != previousColors)
         emit themeColorsChanged();
+#endif
 }
 
 void Backend::watchOmarchyTheme() {
