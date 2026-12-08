@@ -366,10 +366,17 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
         static const QRegularExpression headingRe(QStringLiteral("^(#{1,6})(\\s+)(.*)$"));
         const QRegularExpressionMatch heading = headingRe.match(text);
         if (heading.hasMatch()) {
+            // Live preview: hide "# " unless the caret is on this line, and
+            // size the heading by its level like a word processor would.
+            const bool caretHere = !m_caret.isNull() && m_caret.block() == currentBlock();
             setFormat(0, heading.capturedLength(1) + heading.capturedLength(2),
-                      m_markerFormat);
-            setFormat(heading.capturedStart(3), heading.capturedLength(3),
-                      m_headingFormat);
+                      caretHere ? m_markerFormat : m_hiddenMarkerFormat);
+            QTextCharFormat sized = m_headingFormat;
+            const qreal base = document() ? document()->defaultFont().pointSizeF() : -1;
+            static const qreal scale[] = {1.0, 1.6, 1.4, 1.25, 1.12, 1.05, 1.0};
+            if (base > 0)
+                sized.setFontPointSize(base * scale[qBound(1, int(heading.capturedLength(1)), 6)]);
+            setFormat(heading.capturedStart(3), heading.capturedLength(3), sized);
             return;
         }
     }
@@ -450,9 +457,11 @@ void MarkdownHighlighter::highlightInline(const QString &text) {
     const int caret = !m_caret.isNull() && m_caret.block() == currentBlock()
         ? m_caret.positionInBlock() : -1;
     for (const InlineMarkup &item : markup) {
-        const bool atCaret = caret >= item.markers[0].start
-            && caret <= item.markers[1].start + item.markers[1].length;
         for (const Span &marker : item.markers) {
+            // Live preview: a marker shows only while the caret sits within
+            // the marker characters themselves, so styled text reads as plain
+            // styled text even while you type inside it.
+            const bool atCaret = caret > marker.start && caret < marker.start + marker.length;
             if (!atCaret) {
                 setFormat(marker.start, marker.length, m_hiddenMarkerFormat);
                 continue;

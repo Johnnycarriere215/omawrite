@@ -18,10 +18,11 @@ ApplicationWindow {
     readonly property bool darkMode: backend.darkMode
     readonly property color pageColor: backend.themeBackground
     readonly property color textColor: backend.themeForeground
-    readonly property color mutedColor: darkMode ? "#8FB3AF" : "#aeb1b5"
-    readonly property color panelColor: "#081012"
-    readonly property color borderColor: "#163A37"
-    readonly property color faintColor: "#5F7E7B"
+    readonly property bool winPalette: Qt.platform.os === "windows"
+    readonly property color mutedColor: winPalette ? (darkMode ? "#8FB3AF" : "#aeb1b5") : Qt.tint(textColor, Qt.alpha(pageColor, 0.45))
+    readonly property color panelColor: winPalette ? "#081012" : (darkMode ? Qt.lighter(pageColor, 1.25) : Qt.darker(pageColor, 1.06))
+    readonly property color borderColor: winPalette ? "#163A37" : Qt.alpha(backend.themeAccent, 0.3)
+    readonly property color faintColor: winPalette ? "#5F7E7B" : Qt.tint(textColor, Qt.alpha(pageColor, 0.6))
     readonly property color selectionFill: backend.themeSelection
     readonly property color selectionTextColor: backend.themeSelectionForeground
     // The desktop's text size knob (GNOME's text-scaling-factor, which
@@ -411,9 +412,9 @@ ApplicationWindow {
         Rectangle {
             anchors.fill: parent
             gradient: Gradient {
-                GradientStop { position: 0.0; color: "#07110F" }
+                GradientStop { position: 0.0; color: win.winPalette ? "#07110F" : win.pageColor }
                 GradientStop { position: 0.45; color: win.pageColor }
-                GradientStop { position: 1.0; color: "#040708" }
+                GradientStop { position: 1.0; color: win.winPalette ? "#040708" : win.pageColor }
             }
         }
 

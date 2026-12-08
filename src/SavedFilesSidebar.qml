@@ -69,7 +69,7 @@ Rectangle {
 
                 background: Rectangle {
                     radius: 3
-                    color: openButton.hovered ? "#122427" : "transparent"
+                    color: openButton.hovered ? Qt.alpha(accentColor, 0.12) : "transparent"
                     border.width: 1
                     border.color: openButton.hovered ? root.borderColor : "transparent"
                 }
@@ -138,8 +138,8 @@ Rectangle {
 
                 background: Rectangle {
                     radius: 4
-                    color: modelData.current ? "#2400E0CF"
-                         : fileRow.hovered ? "#122427" : "transparent"
+                    color: modelData.current ? Qt.alpha(accentColor, 0.16)
+                         : fileRow.hovered ? Qt.alpha(accentColor, 0.1) : "transparent"
 
                     Rectangle {
                         visible: modelData.current
