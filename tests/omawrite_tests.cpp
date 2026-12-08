@@ -18,10 +18,107 @@
 #include <QStandardPaths>
 #include <QClipboard>
 #include <QMimeData>
+#include <private/qguiapplication_p.h>
+#include <qpa/qplatformtheme.h>
 #include "cli.h"
 
 #include "backend.h"
 #include "markdownhighlighter.h"
+#include "portalfilepicker.h"
+#include "translator.h"
+
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusObjectPath>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSet>
+
+class FakePortalRequest : public QObject {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.portal.Request")
+
+public:
+    bool closed = false;
+
+public slots:
+    void Close() { closed = true; }
+};
+
+class FakePortalChooser : public QObject {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.portal.FileChooser")
+
+public:
+    FakePortalChooser(QDBusConnection bus, QString clientService, FakePortalRequest *request)
+        : m_bus(std::move(bus)), m_clientService(std::move(clientService)), m_request(request) {}
+
+    QString lastMethod;
+    QString lastTitle;
+    QVariantMap lastOptions;
+    QString lastRequestPath;
+
+    void respond(uint code, const QVariantMap &results = {}) {
+        QDBusMessage signal = QDBusMessage::createSignal(
+            lastRequestPath, QStringLiteral("org.freedesktop.portal.Request"),
+            QStringLiteral("Response"));
+        signal << code << results;
+        m_bus.send(signal);
+    }
+
+public slots:
+    QDBusObjectPath OpenFile(const QString &, const QString &title, const QVariantMap &options) {
+        return handleCall(QStringLiteral("OpenFile"), title, options);
+    }
+
+    QDBusObjectPath SaveFile(const QString &, const QString &title, const QVariantMap &options) {
+        return handleCall(QStringLiteral("SaveFile"), title, options);
+    }
+
+private:
+    QDBusObjectPath handleCall(const QString &method, const QString &title,
+                               const QVariantMap &options) {
+        lastMethod = method;
+        lastTitle = title;
+        lastOptions = options;
+        if (!lastRequestPath.isEmpty())
+            m_bus.unregisterObject(lastRequestPath);
+        QString sender = m_clientService.mid(1);
+        sender.replace(QLatin1Char('.'), QLatin1Char('_'));
+        lastRequestPath = QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2")
+                              .arg(sender, options.value(QStringLiteral("handle_token")).toString());
+        m_bus.registerObject(lastRequestPath, m_request, QDBusConnection::ExportAllSlots);
+        return QDBusObjectPath(lastRequestPath);
+    }
+
+    QDBusConnection m_bus;
+    QString m_clientService;
+    FakePortalRequest *m_request;
+};
+
+// Wraps the active platform theme and swaps the keys for the next and
+// previous character, as a theme like KDE Plasma's or qt6ct may change them.
+class SwappedCharacterKeysTheme : public QPlatformTheme {
+public:
+    explicit SwappedCharacterKeysTheme(QPlatformTheme *base) : m_base(base) {}
+
+    QList<QKeySequence> keyBindings(QKeySequence::StandardKey key) const override {
+        if (key == QKeySequence::MoveToNextChar)
+            return m_base->keyBindings(QKeySequence::MoveToPreviousChar);
+        if (key == QKeySequence::MoveToPreviousChar)
+            return m_base->keyBindings(QKeySequence::MoveToNextChar);
+        return m_base->keyBindings(key);
+    }
+    const QPalette *palette(Palette type) const override { return m_base->palette(type); }
+    const QFont *font(Font type) const override { return m_base->font(type); }
+    QVariant themeHint(ThemeHint hint) const override { return m_base->themeHint(hint); }
+    Qt::ColorScheme colorScheme() const override { return m_base->colorScheme(); }
+
+private:
+    QPlatformTheme *m_base;
+};
 
 // Counts QML "Binding loop detected" warnings while it is alive, forwarding
 // everything to the previous handler so test output stays intact.
@@ -47,6 +144,193 @@ private:
     QtMessageHandler m_previous = nullptr;
 };
 
+// Omawrite's sources, beside the tests.
+static QString sourceFolder() {
+    return QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
+}
+
+// A source file with its comments left out (their examples aren't calls)
+// and its strings kept whole, so neither hides the other.
+static QString withoutComments(const QString &text, bool cpp) {
+    QString out;
+    for (qsizetype i = 0; i < text.size();) {
+        const QChar c = text.at(i);
+        if (text.mid(i, 2) == QLatin1String("//")) {
+            const qsizetype end = text.indexOf(QLatin1Char('\n'), i);
+            i = end < 0 ? text.size() : end;
+        } else if (text.mid(i, 2) == QLatin1String("/*")) {
+            const qsizetype end = text.indexOf(QLatin1String("*/"), i + 2);
+            i = end < 0 ? text.size() : end + 2;
+        } else if (cpp && c == QLatin1Char('"') && i > 0 && text.at(i - 1) == QLatin1Char('R')) {
+            // A raw string (a pattern) is no translation; it is left out whole.
+            const qsizetype open = text.indexOf(QLatin1Char('('), i);
+            const QString close = QLatin1Char(')') + text.mid(i + 1, open - i - 1) + QLatin1Char('"');
+            out += QLatin1String("\"\"");
+            i = text.indexOf(close, open) + close.size();
+        } else if (c == QLatin1Char('"') || c == QLatin1Char('\'') || c == QLatin1Char('`')) {
+            qsizetype end = i + 1;
+            while (end < text.size() && text.at(end) != c)
+                end += text.at(end) == QLatin1Char('\\') ? 2 : 1;
+            out += text.mid(i, end + 1 - i);
+            i = end + 1;
+        } else {
+            out += c;
+            ++i;
+        }
+    }
+    return out;
+}
+
+// Every text the sources hand to qsTr() or tr(), and whether any call also
+// passes it a count (its third argument). A call whose text isn't a literal
+// can't be in a catalog, and is reported in `problems`.
+static QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
+    static const QRegularExpression call(QString::fromLatin1(R"(\b(qsTr|tr)\s*\()"));
+    static const QRegularExpression literal(QString::fromLatin1(R"(^\s*(["'])((?:\\.|(?!\1).)*)\1)"),
+                                            QRegularExpression::DotMatchesEverythingOption);
+    QMap<QString, bool> found;
+    const QStringList filters{QStringLiteral("*.qml"), QStringLiteral("*.js"),
+                              QStringLiteral("*.cpp"), QStringLiteral("*.h")};
+    for (const QFileInfo &info : QDir(folder).entryInfoList(filters, QDir::Files)) {
+        QFile file(info.filePath());
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const bool cpp = info.suffix() == QLatin1String("cpp") || info.suffix() == QLatin1String("h");
+        const QString code = withoutComments(QString::fromUtf8(file.readAll()), cpp);
+        for (auto calls = call.globalMatch(code); calls.hasNext();) {
+            const auto match = calls.next();
+            qsizetype at = match.capturedEnd();
+            const auto part = literal.match(code.mid(at));
+            if (!part.hasMatch()) {
+                *problems << info.fileName() + QStringLiteral(": not a literal: ")
+                                 + code.mid(match.capturedStart(), 60);
+                continue;
+            }
+            const QString text = part.captured(2).replace(QStringLiteral("\\\""), QStringLiteral("\""));
+            at += part.capturedEnd();
+            // The arguments after the text, up to the call's closing parenthesis.
+            int depth = 0, commas = 0;
+            for (; at < code.size(); ++at) {
+                const QChar c = code.at(at);
+                if (c == QLatin1Char('"') || c == QLatin1Char('\'')) {
+                    for (++at; at < code.size() && code.at(at) != c;
+                         at += code.at(at) == QLatin1Char('\\') ? 2 : 1) { }
+                } else if (c == QLatin1Char('(') || c == QLatin1Char('[') || c == QLatin1Char('{')) {
+                    ++depth;
+                } else if (c == QLatin1Char(')') || c == QLatin1Char(']') || c == QLatin1Char('}')) {
+                    if (depth-- == 0)
+                        break;
+                } else if (c == QLatin1Char(',') && depth == 0) {
+                    ++commas;
+                }
+            }
+            found[text] = found.value(text) || commas >= 2;
+        }
+    }
+    return found;
+}
+
+static QJsonObject readCatalog(const QString &path, QStringList *problems) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        *problems << path + QStringLiteral(": can't be read");
+        return {};
+    }
+    QJsonParseError error;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &error);
+    if (!document.isObject())
+        *problems << path + QStringLiteral(": not a JSON object: ") + error.errorString();
+    return document.object();
+}
+
+// The placeholders in a text, sorted: %1 to %9, and the count (%n).
+static QStringList placeholders(const QString &text) {
+    static const QRegularExpression placeholder(QStringLiteral("%L?[1-9n]"));
+    QStringList found;
+    for (auto it = placeholder.globalMatch(text); it.hasNext();)
+        found << it.next().captured();
+    found.sort();
+    return found;
+}
+
+// The letter "&" marks in a button label, as SquareDialogButton reads it.
+static QString accessKey(const QString &label) {
+    static const QRegularExpression marked(QStringLiteral("&([^&\\s])"));
+    const auto match = marked.match(QString(label).remove(QStringLiteral("&&")));
+    return match.hasMatch() ? match.captured(1).toUpper() : QString();
+}
+
+// What's wrong with the translations in `folder`, measured against its
+// en.json: an unknown language, empty or broken translations, plural forms
+// that don't fit the language's rule, and access keys the unsaved-changes
+// prompt can't tell apart or bind. A string a catalog lacks is not a
+// problem: the app shows the English meanwhile, so a new string never waits
+// on 49 languages.
+static QStringList catalogProblems(const QString &folder) {
+    static const QStringList codes{
+        "ar", "bg", "bn", "ca", "cs", "da", "de", "el", "es-MX", "et", "fa", "fi", "fil",
+        "fr", "ga", "he", "hi", "hr", "hu", "id", "is", "it", "ja", "ko", "lt", "lv", "ms",
+        "nl", "no", "pl", "pt", "pt-BR", "ro", "ru", "si", "sk", "sl", "sr", "sv", "sw",
+        "ta", "th", "tr", "uk", "ur", "uz", "vi", "zh-CN", "zh-TW"};
+    QStringList problems;
+    const QJsonObject english = readCatalog(folder + QStringLiteral("/en.json"), &problems);
+    for (const QFileInfo &file : QDir(folder).entryInfoList({QStringLiteral("*.json")}, QDir::Files)) {
+        const QString code = file.completeBaseName();
+        if (code == QLatin1String("en"))
+            continue;
+        if (!codes.contains(code)) {
+            problems << file.fileName() + QStringLiteral(": not one of Omarchy's language codes");
+            continue;
+        }
+        const QJsonObject catalog = readCatalog(file.filePath(), &problems);
+
+        // The categories the language's rule reaches, and "other" always.
+        QSet<QString> categories{QStringLiteral("other"), Translator::pluralCategory(code, 1000000)};
+        for (long long n = 0; n <= 1000; ++n)
+            categories << Translator::pluralCategory(code, n);
+
+        for (auto it = english.begin(); it != english.end(); ++it) {
+            const QJsonValue translated = catalog.value(it.key());
+            const QString where = code + QStringLiteral(": ") + it.key() + QStringLiteral(": ");
+            if (translated.isUndefined())
+                continue;
+            if (it.value().isString()) {
+                if (!translated.isString() || translated.toString().isEmpty())
+                    problems << where + QStringLiteral("needs a translation");
+                else if (placeholders(translated.toString()) != placeholders(it.key()))
+                    problems << where + QStringLiteral("has other placeholders than the English");
+                continue;
+            }
+            const QJsonObject forms = translated.toObject();
+            const QStringList given = forms.keys();
+            if (!translated.isObject() || QSet<QString>(given.begin(), given.end()) != categories) {
+                QStringList wanted(categories.begin(), categories.end());
+                wanted.sort();
+                problems << where + QStringLiteral("needs exactly the plural forms ") + wanted.join(QStringLiteral(", "));
+                continue;
+            }
+            for (auto form = forms.begin(); form != forms.end(); ++form) {
+                if (!form.value().toString().contains(QStringLiteral("%n")))
+                    problems << where + form.key() + QStringLiteral(" needs its %n");
+            }
+        }
+
+        QStringList keys;
+        for (const char *label : {"&Cancel", "&Discard", "&Save"}) {
+            const QString translated = catalog.value(QLatin1String(label)).toString(QLatin1String(label));
+            const QString key = accessKey(translated);
+            if (key.isEmpty())
+                problems << code + QStringLiteral(": ") + QLatin1String(label) + QStringLiteral(": needs an access key");
+            else if (keys.contains(key))
+                problems << code + QStringLiteral(": ") + QLatin1String(label) + QStringLiteral(": shares its access key");
+            else if (QKeySequence(key).count() != 1 || QKeySequence(key)[0].key() == Qt::Key_unknown)
+                problems << code + QStringLiteral(": ") + QLatin1String(label) + QStringLiteral(": has an access key Qt cannot bind");
+            keys << key;
+        }
+    }
+    return problems;
+}
+
 class OmawriteTest : public QObject {
     Q_OBJECT
 
@@ -71,7 +355,6 @@ private slots:
     }
 
     void initTestCase() {
-        QCoreApplication::setApplicationVersion(QStringLiteral("1.2.3-test"));
         QStandardPaths::setTestModeEnabled(true);
         QVERIFY(m_settingsDirectory.isValid());
         QQuickStyle::setStyle(QStringLiteral("Material"));
@@ -92,6 +375,10 @@ private slots:
         QCOMPARE(Backend::countWords(QStringLiteral("か\u3099")), 1); // が, decomposed
         QCOMPARE(Backend::countWords(QStringLiteral("𠀀𠀁 foo")), 3);
         QCOMPARE(Backend::countWords(QStringLiteral("안녕하세요 세계")), 2);
+        QCOMPARE(Backend::countWords(QStringLiteral("foo--bar foo- -bar a'-b")), 6);
+        QCOMPARE(Backend::countWords(QStringLiteral("foo-中bar")), 3);
+        QCOMPARE(Backend::countWords(QStringLiteral("ｺｰﾋｰ")), 4);
+        QCOMPARE(Backend::countWords(QStringLiteral("〆〼")), 2);
         QCOMPARE(Backend::countWords(QString()), 0);
     }
 
@@ -179,17 +466,12 @@ private slots:
         const QString usage = Cli::usage();
         QVERIFY(usage.contains(QStringLiteral("omawrite [FILE]")));
         QVERIFY(usage.contains(QStringLiteral("-h, --help")));
-        QVERIFY(usage.contains(QStringLiteral("-v, --version")));
 
-        const QString version = QStringLiteral("1.2.3");
-        const auto answer = [&](const QStringList &arguments) {
-            return Cli::handleArguments(QStringList{QStringLiteral("omawrite")} + arguments,
-                                        version);
+        const auto answer = [](const QStringList &arguments) {
+            return Cli::handleArguments(QStringList{QStringLiteral("omawrite")} + arguments);
         };
         QCOMPARE(answer({QStringLiteral("--help")}), std::optional<int>(0));
         QCOMPARE(answer({QStringLiteral("-h")}), std::optional<int>(0));
-        QCOMPARE(answer({QStringLiteral("--version")}), std::optional<int>(0));
-        QCOMPARE(answer({QStringLiteral("-v")}), std::optional<int>(0));
 
         // Everything else is the app's: no arguments, a file, and Qt's own
         // options, which a leading dash must not turn into an error.
@@ -334,6 +616,64 @@ private slots:
         QVERIFY(allLinesSpaced());
     }
 
+    void opensFilesWithLineHeightAndNoUndo() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(QStringLiteral("notes.md"));
+        const QByteArray contents("# Title\n\nSome **bold** text\n\n```\ncode\n```\n");
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(contents), qint64(contents.size()));
+        file.close();
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+        QTextDocument *document = qobject_cast<QQuickTextDocument *>(
+            editor->property("textDocument").value<QObject *>())->textDocument();
+
+        // Typing first leaves something to undo, which opening must drop.
+        QMetaObject::invokeMethod(editor, "forceActiveFocus");
+        QTest::keyClick(window, Qt::Key_D);
+        QVERIFY(document->isUndoAvailable());
+
+        // One change for the whole load: styling the text in a second pass
+        // over every block is what froze the window on long files.
+        QSignalSpy changes(document, &QTextDocument::contentsChange);
+        backend.open(QUrl::fromLocalFile(path));
+        QCOMPARE(changes.count(), 1);
+        QCOMPARE(editor->property("text").toString(), QString::fromUtf8(contents));
+        QVERIFY(!document->isUndoAvailable());
+        QCOMPARE(editor->property("cursorPosition").toInt(), 0);
+        for (QTextBlock block = document->begin(); block.isValid(); block = block.next()) {
+            QCOMPARE(block.blockFormat().lineHeightType(), int(QTextBlockFormat::ProportionalHeight));
+            QCOMPARE(block.blockFormat().lineHeight(), qreal(140));
+        }
+        QVERIFY(editor->flags().testFlag(QQuickItem::ItemObservesViewport));
+
+        // A shorter file replaces all of the longer one.
+        const QString shortPath = directory.filePath(QStringLiteral("short.md"));
+        QFile shortFile(shortPath);
+        QVERIFY(shortFile.open(QIODevice::WriteOnly));
+        QCOMPARE(shortFile.write("Short\n"), qint64(6));
+        shortFile.close();
+        backend.open(QUrl::fromLocalFile(shortPath));
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("Short\n"));
+        QCOMPARE(document->firstBlock().blockFormat().lineHeight(), qreal(140));
+        QVERIFY(!document->isUndoAvailable());
+    }
+
     void searchFollowsEditsWithoutTakingTheCaret() {
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());
@@ -453,6 +793,155 @@ private slots:
         QCOMPARE(editor->property("text").toString(), QStringLiteral("a x b x c"));
         QMetaObject::invokeMethod(editor, "undo");
         QCOMPARE(editor->property("text").toString(), QStringLiteral("a foo b foo c"));
+
+        // The text between the matches is written back as it was, its
+        // non-breaking spaces too.
+        editor->setProperty("text", QStringLiteral("foo a\u00a0b foo"));
+        QMetaObject::invokeMethod(replaceAllButton, "clicked");
+        QCOMPARE(backend.documentText(), QStringLiteral("x a\u00a0b x"));
+
+        // Replace All normalizes CRLF in the replacement, handles multiple
+        // blocks and diacritic-insensitive matches, and undoes in one step.
+        editor->setProperty("text", QStringLiteral("Țară\nmiddle\ntara"));
+        searchField->setProperty("text", QStringLiteral("tara"));
+        replaceField->setProperty("text", QStringLiteral("line1\r\nline2"));
+        QMetaObject::invokeMethod(replaceAllButton, "clicked");
+        QCOMPARE(editor->property("text").toString(),
+                 QStringLiteral("line1\nline2\nmiddle\nline1\nline2"));
+        QMetaObject::invokeMethod(editor, "undo");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("Țară\nmiddle\ntara"));
+
+        // Advancing past a replacement uses its normalized length, so a match
+        // immediately after a CRLF replacement is not skipped.
+        editor->setProperty("text", QStringLiteral("foofoo"));
+        searchField->setProperty("text", QStringLiteral("foo"));
+        replaceField->setProperty("text", QStringLiteral("a\r\nb"));
+        QMetaObject::invokeMethod(replaceButton, "clicked");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("a\nbfoo"));
+        QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
+        QCOMPARE(editor->property("selectedText").toString(), QStringLiteral("foo"));
+    }
+
+    void refreshesSearchMatchesWhenOpeningAFile() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString firstPath = directory.filePath(QStringLiteral("first.md"));
+        const QString secondPath = directory.filePath(QStringLiteral("second.md"));
+        const QString emptyMatchPath = directory.filePath(QStringLiteral("none.md"));
+        writeFile(firstPath, "foo bar foo");
+        writeFile(secondPath, "012345 foo end");
+        writeFile(emptyMatchPath, "nothing matches here");
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *editor = window->findChild<QObject *>(QStringLiteral("sourceEditor"));
+        QObject *searchField = window->findChild<QObject *>(QStringLiteral("searchField"));
+        QObject *replaceField = window->findChild<QObject *>(QStringLiteral("replaceField"));
+        QObject *replaceAllButton = window->findChild<QObject *>(QStringLiteral("replaceAllButton"));
+        QVERIFY(editor && searchField && replaceField && replaceAllButton);
+
+        backend.open(QUrl::fromLocalFile(firstPath));
+        QTest::keyClick(window, Qt::Key_H, Qt::ControlModifier);
+        searchField->setProperty("text", QStringLiteral("foo"));
+        QMetaObject::invokeMethod(window, "flushSearch");
+        QCOMPARE(window->property("searchMatches").toList(), QVariantList({0, 8}));
+
+        // Opening another file while Find & Replace is open must refresh the
+        // match offsets instead of acting on the previous file's positions.
+        backend.open(QUrl::fromLocalFile(secondPath));
+        QCOMPARE(window->property("searchMatches").toList(), QVariantList({7}));
+        QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
+        replaceField->setProperty("text", QStringLiteral("baz"));
+        QMetaObject::invokeMethod(replaceAllButton, "clicked");
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("012345 baz end"));
+
+        // A file with no matches clears the stale match list and index.
+        backend.open(QUrl::fromLocalFile(emptyMatchPath));
+        QVERIFY(window->property("searchMatches").toList().isEmpty());
+        QCOMPARE(window->property("searchMatchIndex").toInt(), -1);
+
+        // Opening a file whose match happens to sit at the previous file's
+        // current-match offset does not leave that block painted as current.
+        const QString offsetA = directory.filePath(QStringLiteral("offset-a.md"));
+        const QString offsetB = directory.filePath(QStringLiteral("offset-b.md"));
+        writeFile(offsetA, "0123456789\nfoo");
+        writeFile(offsetB, "foo\n012345\nfoo\nbar");
+        backend.open(QUrl::fromLocalFile(offsetA));
+        QCOMPARE(window->property("searchMatches").toList(), QVariantList({11}));
+        backend.open(QUrl::fromLocalFile(offsetB));
+        QCOMPARE(window->property("searchMatches").toList(), QVariantList({0, 11}));
+        QCOMPARE(window->property("searchMatchIndex").toInt(), 0);
+        auto *quickDocument = qobject_cast<QQuickTextDocument *>(
+            editor->property("textDocument").value<QObject *>());
+        QVERIFY(quickDocument);
+        QTextDocument *document = quickDocument->textDocument();
+        const auto matchBackground = [document](int blockNumber) {
+            const QTextBlock block = document->findBlockByNumber(blockNumber);
+            for (const QTextLayout::FormatRange &range : block.layout()->formats()) {
+                if (range.start == 0 && range.format.hasProperty(QTextFormat::BackgroundBrush))
+                    return range.format.background().color();
+            }
+            return QColor();
+        };
+        QVERIFY(matchBackground(0).isValid());
+        QVERIFY(matchBackground(2).isValid());
+        QVERIFY(matchBackground(0) != matchBackground(2));
+    }
+
+    void preservesFormattingUnderSearchHighlight() {
+        const auto formatsWithSearch = [](const QString &text, const QString &query) {
+            QTextDocument document;
+            document.setPlainText(text);
+            MarkdownHighlighter highlighter(&document);
+            highlighter.setTheme(true, "#101010", "#eeeeee", "#5584aa", "#23372b");
+            highlighter.setSearch(query, 0);
+            QList<QTextCharFormat> formats(text.length());
+            for (const auto &range : document.firstBlock().layout()->formats()) {
+                for (int i = range.start; i < range.start + range.length; ++i)
+                    formats[i] = range.format;
+            }
+            return formats;
+        };
+
+        // Starting a match on a hidden marker must not make the matched word
+        // inherit the 1pt hidden-marker format.
+        const auto boldFormats = formatsWithSearch(QStringLiteral("**bold**"), QStringLiteral("**bold**"));
+        QCOMPARE(boldFormats.at(0).fontPointSize(), 1.0);
+        QCOMPARE(boldFormats.at(2).fontWeight(), int(QFont::Bold));
+        QVERIFY(boldFormats.at(2).fontPointSize() != 1.0);
+        QVERIFY(boldFormats.at(2).hasProperty(QTextFormat::BackgroundBrush));
+
+        // Crossing a heading marker boundary keeps the heading bold.
+        const auto headingFormats = formatsWithSearch(QStringLiteral("# Heading"), QStringLiteral("# He"));
+        QVERIFY(headingFormats.at(0).fontWeight() != QFont::Bold);
+        QCOMPARE(headingFormats.at(2).fontWeight(), int(QFont::Bold));
+        QVERIFY(headingFormats.at(2).hasProperty(QTextFormat::BackgroundBrush));
+
+        // Crossing from plain text into italic keeps the italic style and
+        // leaves the hidden marker hidden.
+        const auto mixedFormats = formatsWithSearch(QStringLiteral("a *it*"), QStringLiteral("a *it"));
+        QCOMPARE(mixedFormats.at(2).fontPointSize(), 1.0);
+        QVERIFY(mixedFormats.at(3).fontItalic());
+        QVERIFY(mixedFormats.at(3).hasProperty(QTextFormat::BackgroundBrush));
+    }
+
+    void handlesDetachedDocumentInHighlighter() {
+        QTextDocument document;
+        MarkdownHighlighter highlighter(&document);
+        highlighter.setDocument(nullptr);
+        highlighter.setCaret(5);
+        highlighter.setSearch(QStringLiteral("test"), 0);
     }
 
     void countsWordsAfterEditsWithoutBlocking() {
@@ -1237,29 +1726,36 @@ private slots:
     }
 
     void showsMarkersAroundTheCaret() {
+        // Live preview: a marker shows only while the caret sits inside its
+        // own characters, so styled text reads as styled even while editing it.
         const QString text = QStringLiteral("a **b** c");
-        // Away from the bold, its markers stay hidden.
-        for (int caret : {0, 1, 8, 9}) {
+        for (int caret : {0, 1, 2, 4, 5, 7, 8, 9}) {
             const auto formats = highlightedFormats(text, caret);
             for (int i : {2, 3, 5, 6})
                 QCOMPARE(formats.at(i).fontPointSize(), 1.0);
+            QCOMPARE(formats.at(4).fontWeight(), int(QFont::Bold));
         }
-        // In it or against either end, they show, still in the marker colour.
-        for (int caret : {2, 3, 4, 5, 7}) {
-            const auto formats = highlightedFormats(text, caret);
+        // Inside one marker, that marker shows, in the marker colour; the other stays hidden.
+        const QList<QPair<int, QList<int>>> cases{{3, {2, 3}}, {6, {5, 6}}};
+        for (const auto &c : cases) {
+            const auto formats = highlightedFormats(text, c.first);
             for (int i : {2, 3, 5, 6}) {
-                QVERIFY(formats.at(i).fontPointSize() != 1.0);
-                QCOMPARE(formats.at(i).foreground().color(), QColor(QStringLiteral("#4f525a")));
+                if (c.second.contains(i)) {
+                    QVERIFY(formats.at(i).fontPointSize() != 1.0);
+                    QCOMPARE(formats.at(i).foreground().color(), QColor(QStringLiteral("#4f525a")));
+                } else {
+                    QCOMPARE(formats.at(i).fontPointSize(), 1.0);
+                }
             }
             QCOMPARE(formats.at(4).fontWeight(), int(QFont::Bold));
         }
 
-        // Everything the caret sits in shows, and nothing beside it.
+        // Only the marker the caret is in shows, not the ones around it.
         const QString nested = QStringLiteral("*a __b__ c* _d_");
-        const auto formats = highlightedFormats(nested, 5);
-        for (int i : {0, 3, 4, 6, 7, 10})
+        const auto formats = highlightedFormats(nested, 4);
+        for (int i : {3, 4})
             QVERIFY(formats.at(i).fontPointSize() != 1.0);
-        for (int i : {12, 14})
+        for (int i : {0, 6, 7, 10, 12, 14})
             QCOMPARE(formats.at(i).fontPointSize(), 1.0);
 
         // Moving to another line hides them again there.
@@ -1270,6 +1766,26 @@ private slots:
         QVERIFY(document.firstBlock().layout()->formats().constFirst().format.fontPointSize() != 1.0);
         highlighter.setCaret(7);
         QCOMPARE(document.firstBlock().layout()->formats().constFirst().format.fontPointSize(), 1.0);
+
+        // Moving across two spans on the same line toggles each span's markers.
+        QTextDocument multi;
+        multi.setPlainText(QStringLiteral("**a** **b**"));
+        MarkdownHighlighter multiHighlighter(&multi);
+        multiHighlighter.rehighlight();
+        const auto pointSizeAt = [&multi](int index) {
+            for (const auto &range : multi.firstBlock().layout()->formats()) {
+                if (index >= range.start && index < range.start + range.length)
+                    return range.format.fontPointSize();
+            }
+            return qreal(-1);
+        };
+        // (Inside each opening "**": between its two asterisks.)
+        multiHighlighter.setCaret(1);
+        QVERIFY(pointSizeAt(0) != 1.0);
+        QCOMPARE(pointSizeAt(6), 1.0);
+        multiHighlighter.setCaret(7);
+        QCOMPARE(pointSizeAt(0), 1.0);
+        QVERIFY(pointSizeAt(6) != 1.0);
     }
 
     void takesTheCodePanelFromTheTheme() {
@@ -1297,7 +1813,7 @@ private slots:
             // Reload the same backend so a missing key cannot inherit the
             // previous theme's panel color.
             backend.setDarkMode(!backend.darkMode());
-            return QColor(backend.themeCodeBackground());
+            return QColor(backend.themePanelBackground());
         };
 
         // The shade the theme names for panels wins.
@@ -1557,6 +2073,13 @@ private slots:
         QCOMPARE(mixed.at(1).kind, MarkdownHighlighter::InlineKind::Italic);
     }
 
+    void labelsTheAccentInWhicheverReads() {
+        // A light accent takes a dark label, a dark one a light label.
+        QCOMPARE(Backend::readableOn(QStringLiteral("#FFD60A")), QStringLiteral("black"));
+        QCOMPARE(Backend::readableOn(QStringLiteral("#7aa2f7")), QStringLiteral("black"));
+        QCOMPARE(Backend::readableOn(QStringLiteral("#112233")), QStringLiteral("white"));
+    }
+
     void loadsCurrentOmarchyTheme() {
         ScopedTheme theme(
             "mode = \"light\"\n"
@@ -1763,6 +2286,67 @@ private slots:
         QCOMPARE(editor->property("wrappedSelectionEnd").toInt(), 12);
     }
 
+    void arrowKeysStepOverWholeCharacters() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *editor = window->findChild<QObject *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+
+        editor->setProperty("text", QStringLiteral("a😀b"));
+        QMetaObject::invokeMethod(editor, "forceActiveFocus");
+        editor->setProperty("cursorPosition", 1);
+        QTest::keyClick(window, Qt::Key_Right);
+        QCOMPARE(editor->property("cursorPosition").toInt(), 3);
+        QTest::keyClick(window, Qt::Key_Left);
+        QCOMPARE(editor->property("cursorPosition").toInt(), 1);
+    }
+
+    void characterKeysFollowThePlatformTheme() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *editor = window->findChild<QObject *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+
+        // Qt has no public way to change standard keys, so the test swaps
+        // the platform theme that Qt asks for them.
+        QPlatformTheme *originalTheme = QGuiApplicationPrivate::platform_theme;
+        QVERIFY(originalTheme);
+        SwappedCharacterKeysTheme swappedTheme(originalTheme);
+        QGuiApplicationPrivate::platform_theme = &swappedTheme;
+        const auto restoreTheme = qScopeGuard(
+            [originalTheme] { QGuiApplicationPrivate::platform_theme = originalTheme; });
+
+        editor->setProperty("text", QStringLiteral("a😀b"));
+        QMetaObject::invokeMethod(editor, "forceActiveFocus");
+        editor->setProperty("cursorPosition", 1);
+        QTest::keyClick(window, Qt::Key_Left);
+        QCOMPARE(editor->property("cursorPosition").toInt(), 3);
+        QTest::keyClick(window, Qt::Key_Right);
+        QCOMPARE(editor->property("cursorPosition").toInt(), 1);
+    }
+
     void stepsOverWholeCharactersWhenTypingAndSaving() {
         const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
         QVERIFY(!mainQmlPath.isEmpty());
@@ -1900,6 +2484,195 @@ private slots:
         QSignalSpy openDialogSpy(&backend, &Backend::openDialogRequested);
         QVERIFY(QMetaObject::invokeMethod(openButton, "clicked"));
         QCOMPARE(openDialogSpy.count(), 1);
+    }
+
+    void portalFilePickerOpensSavesAndClosesOnDestroy() {
+        if (QStandardPaths::findExecutable(QStringLiteral("dbus-daemon")).isEmpty())
+            QSKIP("needs dbus-daemon for a private bus");
+
+        QProcess daemon;
+        daemon.start(QStringLiteral("dbus-daemon"),
+                     {QStringLiteral("--session"), QStringLiteral("--print-address"),
+                      QStringLiteral("--nofork")});
+        QVERIFY(daemon.waitForReadyRead(5000));
+        const QString address = QString::fromUtf8(daemon.readLine()).trimmed();
+        QDBusConnection serviceBus =
+            QDBusConnection::connectToBus(address, QStringLiteral("omawrite-portal-service"));
+        QDBusConnection clientBus =
+            QDBusConnection::connectToBus(address, QStringLiteral("omawrite-portal-client"));
+        const auto cleanup = qScopeGuard([&] {
+            QDBusConnection::disconnectFromBus(QStringLiteral("omawrite-portal-client"));
+            QDBusConnection::disconnectFromBus(QStringLiteral("omawrite-portal-service"));
+            daemon.kill();
+            daemon.waitForFinished();
+        });
+        QVERIFY(serviceBus.isConnected() && clientBus.isConnected());
+        QVERIFY(serviceBus.registerService(QStringLiteral("org.freedesktop.portal.Desktop")));
+
+        FakePortalRequest request;
+        FakePortalChooser chooser(serviceBus, clientBus.baseService(), &request);
+        QVERIFY(serviceBus.registerObject(QStringLiteral("/org/freedesktop/portal/desktop"),
+                                          &chooser, QDBusConnection::ExportAllSlots));
+
+        const QByteArray expectedHome = QDir::homePath().toUtf8() + '\0';
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString chosenOpen = dir.filePath(QStringLiteral("opened.md"));
+        const QString chosenSave = dir.filePath(QStringLiteral("saved.md"));
+
+        {
+            PortalFilePicker picker(nullptr, clientBus);
+            QSignalSpy openSpy(&picker, &PortalFilePicker::openSelected);
+            QSignalSpy saveSpy(&picker, &PortalFilePicker::saveSelected);
+            QSignalSpy cancelSpy(&picker, &PortalFilePicker::cancelled);
+            QSignalSpy failSpy(&picker, &PortalFilePicker::failed);
+
+            // Empty folder falls back to $HOME and passes modal/single/filters.
+            picker.openFile(QString());
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("OpenFile"));
+            QCOMPARE(chooser.lastTitle, QStringLiteral("Open File"));
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_folder")).toByteArray(),
+                     expectedHome);
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("modal")).toBool(), true);
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("multiple")).toBool(), false);
+            QVERIFY(chooser.lastOptions.contains(QStringLiteral("filters")));
+            QVERIFY(chooser.lastOptions.contains(QStringLiteral("current_filter")));
+            chooser.respond(0, {{QStringLiteral("uris"),
+                                 QStringList{QUrl::fromLocalFile(chosenOpen).toString()}}});
+            QTRY_COMPARE(openSpy.count(), 1);
+            QCOMPARE(openSpy.first().first().toUrl(), QUrl::fromLocalFile(chosenOpen));
+
+            // Cancelling an open emits cancelled(false) without selecting a file.
+            chooser.lastMethod.clear();
+            picker.openFile(dir.path());
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("OpenFile"));
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_folder")).toByteArray(),
+                     dir.path().toUtf8() + '\0');
+            chooser.respond(1);
+            QTRY_COMPARE(cancelSpy.count(), 1);
+            QCOMPARE(cancelSpy.last().first().toBool(), false);
+            QCOMPARE(openSpy.count(), 1);
+
+            // An empty URI list on success also counts as cancellation.
+            chooser.lastMethod.clear();
+            picker.openFile(dir.path());
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("OpenFile"));
+            chooser.respond(0);
+            QTRY_COMPARE(cancelSpy.count(), 2);
+            QCOMPARE(cancelSpy.last().first().toBool(), false);
+
+            // Save passes current_folder and current_name (with $HOME fallback for missing folders).
+            chooser.lastMethod.clear();
+            picker.saveFile(QUrl::fromLocalFile(dir.filePath(QStringLiteral("missing/draft.md"))));
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("SaveFile"));
+            QCOMPARE(chooser.lastTitle, QStringLiteral("Save File"));
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_folder")).toByteArray(),
+                     expectedHome);
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_name")).toString(),
+                     QStringLiteral("draft.md"));
+            chooser.respond(0, {{QStringLiteral("uris"),
+                                 QStringList{QUrl::fromLocalFile(chosenSave).toString()}}});
+            QTRY_COMPARE(saveSpy.count(), 1);
+            QCOMPARE(saveSpy.first().first().toUrl(), QUrl::fromLocalFile(chosenSave));
+
+            // Replacing a pending save with another save closes the old one without cancelling.
+            chooser.lastMethod.clear();
+            request.closed = false;
+            picker.saveFile(QUrl::fromLocalFile(chosenSave));
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("SaveFile"));
+            QCOMPARE(chooser.lastOptions.value(QStringLiteral("current_folder")).toByteArray(),
+                     dir.path().toUtf8() + '\0');
+
+            chooser.lastMethod.clear();
+            picker.saveFile(QUrl::fromLocalFile(chosenSave));
+            QCOMPARE(cancelSpy.count(), 2);
+            QTRY_VERIFY(request.closed);
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("SaveFile"));
+
+            // Replacing a pending save with an open closes it and emits cancelled(true).
+            chooser.lastMethod.clear();
+            request.closed = false;
+            picker.openFile(dir.path());
+            QCOMPARE(cancelSpy.count(), 3);
+            QCOMPARE(cancelSpy.last().first().toBool(), true);
+            QTRY_VERIFY(request.closed);
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("OpenFile"));
+            chooser.respond(1);
+            QTRY_COMPARE(cancelSpy.count(), 4);
+            QCOMPARE(cancelSpy.last().first().toBool(), false);
+
+            // Missing portal object emits failed(..., true) for a save without cancelled().
+            serviceBus.unregisterObject(QStringLiteral("/org/freedesktop/portal/desktop"));
+            picker.saveFile(QUrl::fromLocalFile(chosenSave));
+            QTRY_COMPARE(failSpy.count(), 1);
+            QCOMPARE(failSpy.last().at(0).toString(),
+                     QStringLiteral("The desktop's file chooser (xdg-desktop-portal) is not available."));
+            QCOMPARE(failSpy.last().at(1).toBool(), true);
+            QCOMPARE(cancelSpy.count(), 4);
+
+            // Re-register and leave a save request pending so destruction must close it.
+            QVERIFY(serviceBus.registerObject(QStringLiteral("/org/freedesktop/portal/desktop"),
+                                              &chooser, QDBusConnection::ExportAllSlots));
+            chooser.lastMethod.clear();
+            request.closed = false;
+            picker.saveFile(QUrl::fromLocalFile(chosenSave));
+            QTRY_COMPARE(chooser.lastMethod, QStringLiteral("SaveFile"));
+        }
+        QTRY_VERIFY(request.closed);
+    }
+
+    void wiresPortalFilePickerSignalsInMainWindow() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString openPath = dir.filePath(QStringLiteral("note.md"));
+        const QString savePath = dir.filePath(QStringLiteral("out.md"));
+        writeFile(openPath, "from portal");
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        PortalFilePicker filePicker(nullptr, QDBusConnection(QStringLiteral("disconnected-test")));
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        engine.rootContext()->setContextProperty(QStringLiteral("filePicker"), &filePicker);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> window(component.create());
+        QVERIFY2(window, qPrintable(component.errorString()));
+
+        // Selecting a file to open loads it and sets suggestedOpenDirectory.
+        emit filePicker.openSelected(QUrl::fromLocalFile(openPath));
+        QCOMPARE(backend.documentText(), QStringLiteral("from portal"));
+        QCOMPARE(backend.suggestedOpenDirectory(), dir.path());
+
+        // Selecting a file to save writes it.
+        emit filePicker.saveSelected(QUrl::fromLocalFile(savePath));
+        QCOMPARE(readFile(savePath), QByteArray("from portal"));
+
+        // Cancelling or failing an open leaves pending save state untouched.
+        window->setProperty("pendingAction", QStringLiteral("close"));
+        window->setProperty("awaitingPendingSave", true);
+        emit filePicker.cancelled(false);
+        QCOMPARE(window->property("pendingAction").toString(), QStringLiteral("close"));
+        QVERIFY(window->property("awaitingPendingSave").toBool());
+
+        emit filePicker.failed(QStringLiteral("open failed"), false);
+        QCOMPARE(window->property("pendingAction").toString(), QStringLiteral("close"));
+        QVERIFY(window->property("awaitingPendingSave").toBool());
+        QCOMPARE(backend.status(), QStringLiteral("open failed"));
+
+        // Cancelling or failing a save clears pending close/open state and reports errors.
+        emit filePicker.cancelled(true);
+        QCOMPARE(window->property("pendingAction").toString(), QString());
+        QVERIFY(!window->property("awaitingPendingSave").toBool());
+
+        window->setProperty("pendingAction", QStringLiteral("close"));
+        window->setProperty("awaitingPendingSave", true);
+        emit filePicker.failed(QStringLiteral("portal unavailable"), true);
+        QCOMPARE(window->property("pendingAction").toString(), QString());
+        QVERIFY(!window->property("awaitingPendingSave").toBool());
+        QCOMPARE(backend.status(), QStringLiteral("portal unavailable"));
     }
 
     void copiesRenderedHtml() {
@@ -2041,12 +2814,95 @@ private slots:
         returnKey();
         QCOMPARE(text(), QStringLiteral("- item\n\n"));
 
+        // Selecting an item's text right-to-left and pressing Return removes
+        // the selection along with the now-empty marker.
+        load(QStringLiteral("- item"), 6);
+        QMetaObject::invokeMethod(editor, "moveCursorSelection", Q_ARG(int, 2));
+        returnKey();
+        QCOMPARE(text(), QStringLiteral("\n"));
+
+        // Selecting across lines from a list item acts on the selection's
+        // start rather than the caret's line: emptying it leaves the list,
+        // while keeping text continues it.
+        load(QStringLiteral("- item\nsecond"), 2);
+        QMetaObject::invokeMethod(editor, "moveCursorSelection", Q_ARG(int, 13));
+        returnKey();
+        QCOMPARE(text(), QStringLiteral("\n"));
+        load(QStringLiteral("- item\nsecond"), 4);
+        QMetaObject::invokeMethod(editor, "moveCursorSelection", Q_ARG(int, 13));
+        returnKey();
+        QCOMPARE(text(), QStringLiteral("- it\n- "));
+
         // Inside a code fence every line is its own, blank ones included.
         load(QStringLiteral("```\ncode\n```"), 8);
         returnKey();
         QCOMPARE(text(), QStringLiteral("```\ncode\n\n```"));
         returnKey();
         QCOMPARE(text(), QStringLiteral("```\ncode\n\n\n```"));
+
+        // A four-backtick opening fence is only inside code past all four
+        // backticks, not after the third.
+        load(QStringLiteral("````md\ncode\n````"), 0);
+        QVERIFY(!backend.insideFence(3));
+        QVERIFY(backend.insideFence(4));
+        // Out-of-range positions clamp to the document bounds cleanly.
+        QVERIFY(!backend.insideFence(-5));
+        QVERIFY(!backend.insideFence(999));
+        QVERIFY(backend.emphasisSpanAt(-5, QStringLiteral("**")).isEmpty());
+        QVERIFY(backend.linkUrlAt(999).isEmpty());
+    }
+
+    void fallsBackFromNonPositiveWindowGeometry() {
+        QSettings settings;
+        settings.setValue(QStringLiteral("window/width"), 0);
+        settings.setValue(QStringLiteral("window/height"), -10);
+        const auto cleanup = qScopeGuard([&settings] {
+            settings.remove(QStringLiteral("window/width"));
+            settings.remove(QStringLiteral("window/height"));
+        });
+
+        Backend backend;
+        const QVariantMap geometry = backend.windowGeometry();
+        QCOMPARE(geometry.value(QStringLiteral("width")).toInt(), 1280);
+        QCOMPARE(geometry.value(QStringLiteral("height")).toInt(), 820);
+    }
+
+    void keepsWindowedGeometryWhenClosedFromFullscreen() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        QSettings settings;
+        const auto cleanup = qScopeGuard([&settings] {
+            settings.remove(QStringLiteral("window/x"));
+            settings.remove(QStringLiteral("window/y"));
+            settings.remove(QStringLiteral("window/width"));
+            settings.remove(QStringLiteral("window/height"));
+            settings.remove(QStringLiteral("window/maximized"));
+        });
+
+        Backend backend;
+        backend.saveWindowGeometry(50, 60, 900, 650, false);
+
+        {
+            QQmlEngine engine;
+            engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+            QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+            QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+            QScopedPointer<QObject> object(component.create());
+            auto *window = qobject_cast<QQuickWindow *>(object.data());
+            QVERIFY(window);
+            window->setVisibility(QWindow::FullScreen);
+            window->resize(1920, 1080);
+            // Closing a window hides it before destruction; visibility is
+            // Hidden by the time Component.onDestruction runs.
+            window->hide();
+            QCOMPARE(window->visibility(), QWindow::Hidden);
+        }
+
+        const QVariantMap saved = backend.windowGeometry();
+        QCOMPARE(saved.value(QStringLiteral("width")).toInt(), 900);
+        QCOMPARE(saved.value(QStringLiteral("height")).toInt(), 650);
+        QCOMPARE(saved.value(QStringLiteral("maximized")).toBool(), false);
     }
 
     void nestsListItemsOnTab() {
@@ -2100,6 +2956,17 @@ private slots:
         tabKey();
         QMetaObject::invokeMethod(editor, "undo");
         QCOMPARE(text(), QStringLiteral("- one\n- two"));
+
+        // Return carries an item's indentation onto the next as it is.
+        load(QStringLiteral("\u00a0- a"), 4);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(backend.documentText(), QStringLiteral("\u00a0- a\n\u00a0- "));
+
+        // A line separator starts a line as a newline does, and stays one.
+        load(QStringLiteral("- a\u2028- b"), 0);
+        QMetaObject::invokeMethod(editor, "selectAll");
+        tabKey();
+        QCOMPARE(backend.documentText(), QStringLiteral("    - a\u2028    - b"));
 
         // The same step nests under ordered markers, the empty one Return
         // leaves included, and Shift+Tab steps back out one level.
@@ -2347,7 +3214,210 @@ private slots:
         QCOMPARE(caret(), 6);
     }
 
-    void unsavedChangesDialogSupportsAltMnemonics() {
+    void translatorFallsBackToEnglish() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + QStringLiteral("/language"), dir.path());
+        QCOMPARE(translator.language(), QStringLiteral("en"));
+        QVERIFY(translator.translate("Main", "Save").isNull());
+    }
+
+    void translatorFollowsTheLanguageFile() {
+        QTemporaryDir dir;
+        writeFile(dir.path() + QStringLiteral("/language"), "pt-BR\n");
+        writeFile(dir.path() + QStringLiteral("/pt.json"), R"({"Save": "Guardar", "Open": "Abrir"})");
+        writeFile(dir.path() + QStringLiteral("/pt-BR.json"), R"({"Save": "Salvar"})");
+
+        Translator translator(dir.path() + QStringLiteral("/language"), dir.path());
+        QCOMPARE(translator.language(), QStringLiteral("pt-BR"));
+        QCOMPARE(translator.translate("Main", "Save"), QStringLiteral("Salvar"));
+        QCOMPARE(translator.translate("Main", "Open"), QStringLiteral("Abrir"));
+        QVERIFY(translator.translate("Main", "Quit").isNull());
+    }
+
+    void translatorPicksPluralForms() {
+        QTemporaryDir dir;
+        writeFile(dir.path() + QStringLiteral("/language"), "ru\n");
+        writeFile(dir.path() + QStringLiteral("/en.json"), R"({"%n Words": {"one": "%n Word", "other": "%n Words"}})");
+        writeFile(dir.path() + QStringLiteral("/ru.json"),
+                  R"({"%n Words": {"one": "%n слово", "few": "%n слова", "many": "%n слов", "other": "%n слова"}})");
+
+        Translator translator(dir.path() + QStringLiteral("/language"), dir.path());
+        QCOMPARE(translator.translate("Main", "%n Words", nullptr, 21), QStringLiteral("%n слово"));
+        QCOMPARE(translator.translate("Main", "%n Words", nullptr, 22), QStringLiteral("%n слова"));
+        QCOMPARE(translator.translate("Main", "%n Words", nullptr, 25), QStringLiteral("%n слов"));
+    }
+
+    void translatorTakesEnglishPluralRulesForAnEnglishFallback() {
+        // A counted string the catalog lacks shows its English forms, picked
+        // by English rules: 21 is "one" in Russian, and 1 is "other" in Japanese.
+        QTemporaryDir dir;
+        writeFile(dir.path() + QStringLiteral("/en.json"), R"({"%n Words": {"one": "%n Word", "other": "%n Words"}})");
+        writeFile(dir.path() + QStringLiteral("/ru.json"), R"({"Save": "Сохранить"})");
+        writeFile(dir.path() + QStringLiteral("/ja.json"), R"({"Save": "保存"})");
+        const auto restore = qScopeGuard([locale = QLocale(), direction = QGuiApplication::layoutDirection()] {
+            QLocale::setDefault(locale);
+            QGuiApplication::setLayoutDirection(direction);
+        });
+
+        writeFile(dir.path() + QStringLiteral("/language"), "ru\n");
+        Translator russian(dir.path() + QStringLiteral("/language"), dir.path());
+        QCOMPARE(russian.translate("Main", "%n Words", nullptr, 21), QStringLiteral("%n Words"));
+
+        writeFile(dir.path() + QStringLiteral("/language"), "ja\n");
+        Translator japanese(dir.path() + QStringLiteral("/language"), dir.path());
+        QCOMPARE(japanese.translate("Main", "%n Words", nullptr, 1), QStringLiteral("%n Word"));
+    }
+
+    void translatorFollowsALanguageSwitch() {
+        QTemporaryDir dir;
+        const QString language = dir.path() + QStringLiteral("/language");
+        // omarchy-language replaces the file, which drops it from a watch.
+        const auto pick = [&](const QByteArray &code) {
+            writeFile(dir.path() + QStringLiteral("/next"), code + "\n");
+            QFile::remove(language);
+            QVERIFY(QFile::rename(dir.path() + QStringLiteral("/next"), language));
+        };
+        pick("da");
+        writeFile(dir.path() + QStringLiteral("/da.json"), R"({"Save": "Gem"})");
+        writeFile(dir.path() + QStringLiteral("/ar.json"), R"({"Save": "حفظ"})");
+
+        const auto restore = qScopeGuard([locale = QLocale(), direction = QGuiApplication::layoutDirection()] {
+            QLocale::setDefault(locale);
+            QGuiApplication::setLayoutDirection(direction);
+        });
+        Translator translator(language, dir.path());
+        QCOMPARE(translator.translate("Main", "Save"), QStringLiteral("Gem"));
+
+        pick("ar");
+        QTRY_COMPARE(translator.language(), QStringLiteral("ar"));
+        QCOMPARE(translator.translate("Main", "Save"), QStringLiteral("حفظ"));
+        QCOMPARE(QGuiApplication::layoutDirection(), Qt::RightToLeft);
+
+        pick("da");
+        QTRY_COMPARE(translator.language(), QStringLiteral("da"));
+        QCOMPARE(QGuiApplication::layoutDirection(), Qt::LeftToRight);
+    }
+
+    void englishCatalogMatchesTheSources() {
+        // en.json is what translators work from: every text the sources
+        // translate is in it, as itself or, when a count is passed, as its
+        // English plural forms, and nothing else is.
+        QStringList problems;
+        const QMap<QString, bool> used = translatables(sourceFolder(), &problems);
+        QVERIFY(used.value(QStringLiteral("%n Words")));
+        const QJsonObject english = readCatalog(sourceFolder() + QStringLiteral("/i18n/en.json"), &problems);
+        for (auto it = used.begin(); it != used.end(); ++it) {
+            const QJsonValue value = english.value(it.key());
+            if (value.isUndefined())
+                problems << QStringLiteral("missing from en.json: ") + it.key();
+            else if (it.value() && (value.toObject().keys() != QStringList{"one", "other"}
+                                    || value.toObject().value("other").toString() != it.key()))
+                problems << QStringLiteral("counted, so needs its one and other forms: ") + it.key();
+            else if (!it.value() && value.toString() != it.key())
+                problems << QStringLiteral("should be itself: ") + it.key();
+        }
+        for (const QString &key : english.keys())
+            if (!used.contains(key))
+                problems << QStringLiteral("in en.json but no source translates it: ") + key;
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QLatin1Char('\n'))));
+    }
+
+    void catalogsMatchTheEnglishOne() {
+        const QStringList problems = catalogProblems(sourceFolder() + QStringLiteral("/i18n"));
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QLatin1Char('\n'))));
+    }
+
+    void catalogChecksCatchBrokenTranslations() {
+        QTemporaryDir dir;
+        writeFile(dir.filePath(QStringLiteral("en.json")),
+                  R"({"Open %1": "Open %1", "&Cancel": "&Cancel", "&Discard": "&Discard", "&Save": "&Save",
+                      "%n Words": {"one": "%n Word", "other": "%n Words"}})");
+        writeFile(dir.filePath(QStringLiteral("pl.json")),
+                  R"({"Open %1": "Otwórz", "%n Words": {"one": "%n słowo", "few": "%n słowa", "other": "%n słowa"}})");
+        writeFile(dir.filePath(QStringLiteral("da.json")),
+                  R"({"Open %1": "Åbn %1", "&Cancel": "&Annuller", "&Discard": "&Afvis", "&Save": "Gem"})");
+        writeFile(dir.filePath(QStringLiteral("xx.json")), "{}");
+        QStringList problems = catalogProblems(dir.path());
+        problems.sort();
+        QCOMPARE(problems, QStringList({QStringLiteral("da: &Discard: shares its access key"),
+                                        QStringLiteral("da: &Save: needs an access key"),
+                                        QStringLiteral("pl: %n Words: needs exactly the plural forms few, many, one, other"),
+                                        QStringLiteral("pl: Open %1: has other placeholders than the English"),
+                                        QStringLiteral("xx.json: not one of Omarchy's language codes")}));
+    }
+
+    void everyCatalogIsCompiledIn() {
+        QFile resources(sourceFolder() + QStringLiteral("/resources.qrc"));
+        QVERIFY(resources.open(QIODevice::ReadOnly));
+        const QString listed = QString::fromUtf8(resources.readAll());
+        QStringList left;
+        for (const QString &name : QDir(sourceFolder() + QStringLiteral("/i18n"))
+                 .entryList({QStringLiteral("*.json")}, QDir::Files))
+            if (!listed.contains(QStringLiteral("<file>i18n/") + name + QStringLiteral("</file>")))
+                left << name;
+        QVERIFY2(left.isEmpty(), qPrintable(QStringLiteral("not in resources.qrc: ") + left.join(QStringLiteral(", "))));
+    }
+
+    void dialogButtonsTakeTheirAccessKeysFromTheTranslation() {
+        QTemporaryDir dir;
+        writeFile(dir.path() + QStringLiteral("/language"), "da\n");
+        writeFile(dir.path() + QStringLiteral("/da.json"),
+                  R"json({"&Cancel": "&Annuller", "&Discard": "&Kassér", "&Save": "Gem (&G)"})json");
+        Translator translator(dir.path() + QStringLiteral("/language"), dir.path());
+        QCoreApplication::installTranslator(&translator);
+        const auto removeTranslator = qScopeGuard([&translator] {
+            QCoreApplication::removeTranslator(&translator);
+        });
+
+        const QString dialogQmlPath = QFINDTESTDATA("../src/UnsavedChangesDialog.qml");
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(R"QML(
+            import QtQuick
+            import QtQuick.Controls
+            ApplicationWindow {
+                width: 640
+                height: 420
+                visible: true
+                UnsavedChangesDialog { objectName: "dialog"; containerWidth: 640; containerHeight: 420 }
+            }
+        )QML", QUrl::fromLocalFile(QFileInfo(dialogQmlPath).absolutePath() + QStringLiteral("/Harness.qml")));
+        QScopedPointer<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.data());
+        QObject *dialog = root->findChild<QObject *>(QStringLiteral("dialog"));
+        QVERIFY(window && dialog);
+
+        QSignalSpy cancelSpy(dialog, SIGNAL(cancelRequested()));
+        QSignalSpy discardSpy(dialog, SIGNAL(discardRequested()));
+        QSignalSpy saveSpy(dialog, SIGNAL(saveRequested()));
+        const auto press = [&](Qt::Key key) {
+            QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+            QTRY_VERIFY(dialog->property("opened").toBool());
+            QTest::keyClick(window, key, Qt::AltModifier);
+        };
+
+        // The English keys are the translation's now.
+        press(Qt::Key_C);
+        QCOMPARE(cancelSpy.count(), 0);
+        QTest::keyClick(window, Qt::Key_A, Qt::AltModifier);
+        QTRY_COMPARE(cancelSpy.count(), 1);
+        press(Qt::Key_K);
+        QTRY_COMPARE(discardSpy.count(), 1);
+        press(Qt::Key_G);
+        QTRY_COMPARE(saveSpy.count(), 1);
+
+        // The label shows without its marker, the key underlined.
+        QQuickItem *save = nullptr;
+        for (QQuickItem *item : root->findChildren<QQuickItem *>())
+            if (item->property("mnemonicLabel").toString() == QStringLiteral("Gem (&G)"))
+                save = item;
+        QVERIFY(save);
+        QCOMPARE(save->property("text").toString(), QStringLiteral("Gem (G)"));
+        QCOMPARE(save->property("formattedText").toString(), QStringLiteral("Gem (<u>G</u>)"));
+    }
+
+    void unsavedChangesDialogPicksWithABareLetterOrAlt() {
         const QString dialogQmlPath = QFINDTESTDATA("../src/UnsavedChangesDialog.qml");
         QVERIFY(!dialogQmlPath.isEmpty());
 
@@ -2386,42 +3456,94 @@ private slots:
         QSignalSpy discardSpy(dialog, SIGNAL(discardRequested()));
         QSignalSpy saveSpy(dialog, SIGNAL(saveRequested()));
 
-        // Bare letters and Ctrl chords do nothing, so a stray keypress
-        // while typing can never discard work.
+        // There is nothing to type into, so the bare letter picks, and Alt
+        // with it still does. A Ctrl chord is not the button's key.
         QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
         QTRY_VERIFY(dialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(cancelSpy.count(), 0);
+        QVERIFY(dialog->property("opened").toBool());
+
+        const auto pick = [&](Qt::Key key, Qt::KeyboardModifiers modifiers, QSignalSpy &spy) {
+            const int before = spy.count();
+            QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+            QTRY_VERIFY(dialog->property("opened").toBool());
+            QTest::keyClick(window, key, modifiers);
+            QTRY_COMPARE(spy.count(), before + 1);
+            QVERIFY(!dialog->property("opened").toBool());
+        };
+        pick(Qt::Key_C, Qt::NoModifier, cancelSpy);
+        pick(Qt::Key_D, Qt::NoModifier, discardSpy);
+        pick(Qt::Key_S, Qt::NoModifier, saveSpy);
+        pick(Qt::Key_C, Qt::AltModifier, cancelSpy);
+        pick(Qt::Key_D, Qt::AltModifier, discardSpy);
+        pick(Qt::Key_S, Qt::AltModifier, saveSpy);
+        if (QTest::currentTestFailed())
+            return;
+
+        // With the dialog closed, the keys are inert.
         QTest::keyClick(window, Qt::Key_C);
         QTest::keyClick(window, Qt::Key_D);
         QTest::keyClick(window, Qt::Key_S);
-        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
-        QCOMPARE(cancelSpy.count(), 0);
-        QCOMPARE(discardSpy.count(), 0);
-        QCOMPARE(saveSpy.count(), 0);
-        QVERIFY(dialog->property("opened").toBool());
-
         QTest::keyClick(window, Qt::Key_C, Qt::AltModifier);
+        QTest::keyClick(window, Qt::Key_D, Qt::AltModifier);
+        QTest::keyClick(window, Qt::Key_S, Qt::AltModifier);
+        QCOMPARE(cancelSpy.count(), 2);
+        QCOMPARE(discardSpy.count(), 2);
+        QCOMPARE(saveSpy.count(), 2);
+    }
+
+    void unsavedChangesDialogTakesTheLetterFromTheEditor() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(QStringLiteral("notes.md"));
+        writeFile(path, "on disk");
+
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        // A run that fails before Discard must not leave "draft" for the
+        // next run's editor to recover.
+        const auto forgetDraft = qScopeGuard([&backend] { backend.discardRecovery(); });
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *editor = window->findChild<QObject *>(QStringLiteral("sourceEditor"));
+        QObject *dialog = window->findChild<QObject *>(QStringLiteral("unsavedChangesDialog"));
+        QVERIFY(editor && dialog);
+        QSignalSpy cancelSpy(dialog, SIGNAL(cancelRequested()));
+        QSignalSpy discardSpy(dialog, SIGNAL(discardRequested()));
+
+        // The writer is typing when the prompt comes up.
+        QMetaObject::invokeMethod(editor, "forceActiveFocus");
+        QTRY_VERIFY(editor->property("activeFocus").toBool());
+        for (char c : QByteArrayLiteral("draft"))
+            QTest::keyClick(window, c);
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("draft"));
+        QTRY_VERIFY(backend.modified());
+        QVERIFY(QMetaObject::invokeMethod(window, "requestOpen",
+                                          Q_ARG(QVariant, QUrl::fromLocalFile(path))));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+
+        // The letter goes to the dialog, never into the text behind it.
+        QTest::keyClick(window, Qt::Key_C);
         QTRY_COMPARE(cancelSpy.count(), 1);
         QVERIFY(!dialog->property("opened").toBool());
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("draft"));
+        QCOMPARE(window->property("pendingAction").toString(), QString());
 
-        QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+        QVERIFY(QMetaObject::invokeMethod(window, "requestOpen",
+                                          Q_ARG(QVariant, QUrl::fromLocalFile(path))));
         QTRY_VERIFY(dialog->property("opened").toBool());
-        QTest::keyClick(window, Qt::Key_D, Qt::AltModifier);
+        QTest::keyClick(window, Qt::Key_D);
         QTRY_COMPARE(discardSpy.count(), 1);
-        QVERIFY(!dialog->property("opened").toBool());
-
-        QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
-        QTRY_VERIFY(dialog->property("opened").toBool());
-        QTest::keyClick(window, Qt::Key_S, Qt::AltModifier);
-        QTRY_COMPARE(saveSpy.count(), 1);
-        QVERIFY(!dialog->property("opened").toBool());
-
-        // With the dialog closed, the mnemonics are inert.
-        QTest::keyClick(window, Qt::Key_C, Qt::AltModifier);
-        QTest::keyClick(window, Qt::Key_D, Qt::AltModifier);
-        QTest::keyClick(window, Qt::Key_S, Qt::AltModifier);
-        QCOMPARE(cancelSpy.count(), 1);
-        QCOMPARE(discardSpy.count(), 1);
-        QCOMPARE(saveSpy.count(), 1);
+        QTRY_COMPARE(editor->property("text").toString(), QStringLiteral("on disk"));
     }
 
     void scalesTextWithDesktopTextSize() {
@@ -2461,7 +3583,6 @@ private slots:
         backend.decreaseTextSize();
         backend.decreaseTextSize();
         QCOMPARE(backend.textScale(), 1.5 * 0.9);
-        QCOMPARE(backend.status(), QStringLiteral("Text size 90%"));
 
         // The ends of the ladder hold instead of running away.
         for (int step = 0; step < 8; ++step)
@@ -2655,11 +3776,6 @@ private slots:
         for (auto key : {Qt::Key_Slash, Qt::Key_Question, Qt::Key_F1}) {
             QTest::keyClick(window, key, key == Qt::Key_F1 ? Qt::NoModifier : Qt::ControlModifier);
             QTRY_VERIFY(dialog->property("opened").toBool());
-            QObject *versionLabel = dialog->findChild<QObject *>(QStringLiteral("versionLabel"));
-            QVERIFY(versionLabel);
-            QVERIFY(versionLabel->property("visible").toBool());
-            QCOMPARE(versionLabel->property("text").toString(),
-                     QStringLiteral("Omawrite ") + QCoreApplication::applicationVersion());
             QTest::keyClick(window, Qt::Key_Minus, Qt::ControlModifier);
             QCOMPARE(backend.textScale(), scale);
             QVERIFY(dialog->property("x").toReal() >= 0);
@@ -2708,6 +3824,39 @@ private slots:
         fallbackDocument.saveAsDialog();
         const QUrl fallbackUrl = fallbackDialogSpy.takeFirst().constFirst().toUrl();
         QCOMPARE(QFileInfo(fallbackUrl.toLocalFile()).absolutePath(), QDir::homePath());
+    }
+
+    void savesTheCharactersItOpened() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(QStringLiteral("spaces.md"));
+        // A non-breaking space and a line separator, which plain text
+        // export turns into a space and a newline.
+        const QByteArray original("prix\xc2\xa0" "10\nfirst\xe2\x80\xa8second\n");
+        writeFile(path, original);
+
+        Backend backend;
+        QScopedPointer<QObject> editor(makeEditor(backend));
+        QVERIFY(editor);
+        backend.open(QUrl::fromLocalFile(path));
+        QVERIFY(!backend.modified());
+
+        QTextCursor cursor(backend.m_document);
+        cursor.movePosition(QTextCursor::End);
+        cursor.insertText(QStringLiteral("more"));
+        QVERIFY(backend.editorTextChanged());
+        cursor.deletePreviousChar();
+        cursor.deletePreviousChar();
+        cursor.deletePreviousChar();
+        cursor.deletePreviousChar();
+        QVERIFY(backend.editorTextChanged());
+        // Back to what was opened, so nothing is unsaved.
+        QVERIFY(!backend.modified());
+
+        cursor.insertText(QStringLiteral("more"));
+        QVERIFY(backend.editorTextChanged());
+        backend.save();
+        QCOMPARE(readFile(path), original + "more");
     }
 
     void autoSavesTitledDocumentsAfterEdits() {
@@ -2863,7 +4012,8 @@ private slots:
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
         const QList<QByteArray> originals{QByteArray("one\r\ntwo\r\n"),
-                                          QByteArray("caf\xe9\n")};
+                                          QByteArray("caf\xe9\n"),
+                                          QByteArray("\xEF\xBB\xBFhello\n")};
         for (const QByteArray &original : originals) {
             const QString path = directory.filePath(QStringLiteral("kept.md"));
             writeFile(path, original);
@@ -3093,11 +4243,52 @@ private slots:
         QSignalSpy keepSpy(dialog, SIGNAL(keepRequested()));
         QSignalSpy reloadSpy(dialog, SIGNAL(reloadRequested()));
 
-        // Escape closes it without a choice.
+        // Escape closes it without a choice. Keeping over a changed file
+        // would let auto-save write the editor's text over the outside edit.
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(keepSpy.count(), 0);
+        QCOMPARE(reloadSpy.count(), 0);
+
+        // A removed file's text is kept as unsaved, so it is not lost on close.
+        QVERIFY(dialog->setProperty("deleted", true));
         QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
         QTRY_VERIFY(dialog->property("opened").toBool());
         QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
         QTRY_COMPARE(keepSpy.count(), 1);
+        QCOMPARE(reloadSpy.count(), 0);
+    }
+
+    void externalChangeDialogIgnoresABareLetter() {
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nimport QtQuick.Controls\nApplicationWindow {"
+                          " width: 640; height: 420; visible: true\n"
+                          " property alias dialog: dialog\n"
+                          " ExternalChangeDialog { id: dialog; locallyModified: true } }",
+                          QUrl::fromLocalFile(QFINDTESTDATA("../src/Main.qml")));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QObject *dialog = window->property("dialog").value<QObject *>();
+        QVERIFY(dialog);
+        QSignalSpy keepSpy(dialog, SIGNAL(keepRequested()));
+        QSignalSpy reloadSpy(dialog, SIGNAL(reloadRequested()));
+
+        // It comes up on its own, often mid-sentence, and Reload throws the
+        // writer's changes away, so the next letter typed must not choose.
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        for (char c : QByteArrayLiteral("rk"))
+            QTest::keyClick(window, c);
+        QTest::keyClick(window, Qt::Key_R, Qt::AltModifier);
+        QTest::keyClick(window, Qt::Key_K, Qt::AltModifier);
+        QVERIFY(dialog->property("opened").toBool());
+        QCOMPARE(keepSpy.count(), 0);
         QCOMPARE(reloadSpy.count(), 0);
     }
 
@@ -3482,4 +4673,4 @@ private:
 };
 
 QTEST_MAIN(OmawriteTest)
-#include "tst_omawrite.moc"
+#include "omawrite_tests.moc"

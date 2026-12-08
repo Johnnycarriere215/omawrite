@@ -6,8 +6,9 @@ function normalizePlainText(text) {
 
 function replaceRange(editor, rangeStart, rangeEnd, replacement,
                       selectionStartOffset, selectionEndOffset) {
-    var start = Math.max(0, Math.min(editor.text.length, rangeStart));
-    var end = Math.max(start, Math.min(editor.text.length, rangeEnd));
+    var docLength = editor.length;
+    var start = Math.max(0, Math.min(docLength, rangeStart));
+    var end = Math.max(start, Math.min(docLength, rangeEnd));
     var insertedText = normalizePlainText(replacement);
 
     // The editor makes the change as one edit, so a single undo takes it back.
@@ -49,13 +50,13 @@ function toggleWrap(editor, marker, span) {
         } else if (start >= span.textEnd) {
             editor.cursorPosition = span.end;
         } else {
-            var content = editor.text.slice(span.contentStart, span.contentEnd);
+            var content = editor.rawText().slice(span.contentStart, span.contentEnd);
             var caret = Math.max(0, start - span.contentStart);
             replaceRange(editor, span.start, span.end, content, caret, caret);
         }
         return;
     }
-    var text = editor.text;
+    var text = editor.rawText();
     var size = marker.length;
     var mark = marker.charAt(0);
     var runFrom = function(position, step, limit) {

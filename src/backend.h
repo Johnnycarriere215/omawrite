@@ -30,8 +30,10 @@ class Backend : public QObject {
     Q_PROPERTY(QString themeBackground READ themeBackground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themeForeground READ themeForeground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themeAccent READ themeAccent NOTIFY themeColorsChanged)
+    Q_PROPERTY(QString themeAccentForeground READ themeAccentForeground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themeSelection READ themeSelection NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themeSelectionForeground READ themeSelectionForeground NOTIFY themeColorsChanged)
+    Q_PROPERTY(QString themePanelBackground READ themePanelBackground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString editorFont READ editorFont WRITE setEditorFont NOTIFY editorFontChanged)
     Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT)
     Q_PROPERTY(QVariantList savedFiles READ savedFiles NOTIFY savedFilesChanged)
@@ -59,8 +61,9 @@ public:
     QString themeBackground() const { return m_themeBackground; }
     QString themeForeground() const { return m_themeForeground; }
     QString themeAccent() const { return m_themeAccent; }
+    QString themeAccentForeground() const { return readableOn(m_themeAccent); }
     QString themeSelection() const { return m_themeSelection; }
-    QString themeCodeBackground() const { return m_themeCodeBackground; }
+    QString themePanelBackground() const { return m_themePanelBackground; }
     QString themeSelectionForeground() const { return m_themeSelectionForeground; }
     QString editorFont() const { return m_editorFont; }
     void setEditorFont(const QString &family);
@@ -72,16 +75,20 @@ public:
     static int countWords(const QString &text);
     static QString normalizedLinkUrl(const QString &clipboardText);
     static QString suggestedFileName(const QString &text);
+    static QString untitledName();
     static QString tomlValue(const QString &text);
+    static QString readableOn(const QString &color);
     static QFont printFont(const QFont &editorFont, qreal screenDpi);
 
     Q_INVOKABLE void attachDocument(QObject *textDocument);
     Q_INVOKABLE void openDialog();
+    Q_INVOKABLE QString suggestedOpenDirectory() const;
     Q_INVOKABLE void open(const QUrl &url);
     void openOrStartFile(const QUrl &url);
     Q_INVOKABLE void save();
     Q_INVOKABLE void saveAsDialog();
     Q_INVOKABLE void saveAs(const QUrl &url);
+    Q_INVOKABLE void setStatus(const QString &status);
     Q_INVOKABLE void discardRecovery();
     Q_INVOKABLE void reloadFromDisk();
     Q_INVOKABLE void keepExternalVersion();
@@ -94,6 +101,7 @@ public:
     Q_INVOKABLE void newWindow();
     Q_INVOKABLE QString clipboardUrl() const;
     Q_INVOKABLE QString clipboardText() const;
+    Q_INVOKABLE QString documentText() const { return currentDocumentText(); }
     Q_INVOKABLE bool editorTextChanged();
     Q_INVOKABLE void setCaretPosition(int position);
     Q_INVOKABLE QString linkUrlAt(int position) const;
@@ -102,6 +110,7 @@ public:
     Q_INVOKABLE void setSearchHighlight(const QString &query, int currentMatchStart);
     Q_INVOKABLE QVariantList searchMatches(const QString &query) const;
     Q_INVOKABLE void replaceRange(int start, int end, const QString &text);
+    Q_INVOKABLE void replaceAll(const QString &query, const QString &replacement);
     Q_INVOKABLE bool insideFence(int position) const;
     Q_INVOKABLE QVariantMap windowGeometry() const;
     Q_INVOKABLE void saveWindowGeometry(int x, int y, int width, int height, bool maximized);
@@ -113,6 +122,12 @@ public:
     // Markdown for an image file, relative to the note's folder when it can be.
     Q_INVOKABLE QString imageMarkdownForFile(const QUrl &url) const;
     Q_INVOKABLE bool isImageFile(const QUrl &url) const;
+    // Where the image picker starts: the note's folder, or home.
+    Q_INVOKABLE QString imageFolder() const { return imageBaseDir(); }
+
+public slots:
+    // The untitled name follows the language.
+    void retranslate();
 
 signals:
     void fileUrlChanged();
@@ -129,6 +144,7 @@ signals:
     void openDialogRequested();
     void saveDialogRequested(const QUrl &suggestedUrl);
     void saveSucceeded();
+    void fileOpened();
     void externalChangeDetected(bool deleted, bool locallyModified);
 
 private:
@@ -139,7 +155,6 @@ private:
     void setTextZoom(qreal zoom);
     void setFileUrl(const QUrl &url);
     void setModified(bool modified);
-    void setStatus(const QString &status);
     void saveTo(const QUrl &url);
     QUrl suggestedSaveUrl() const;
     QString currentDocumentText() const;
@@ -157,8 +172,8 @@ private:
     void clearRecovery();
     bool diskMatchesKnownContents() const;
     void reportExternalChange(bool deleted);
-    static bool savesUnchanged(const QByteArray &raw);
-    void setKnownFileContents(const QByteArray &contents, bool known);
+    void setKnownFileContents(const QByteArray &contents, const QString &text);
+    void clearKnownFileContents();
     void unwatchFiles();
     void watchCurrentFile();
     void checkWatchedFile();
@@ -212,7 +227,7 @@ private:
     QString m_themeForeground;
     QString m_themeAccent;
     QString m_themeSelection;
-    QString m_themeCodeBackground;
+    QString m_themePanelBackground;
     QString m_themeSelectionForeground;
     QString m_editorFont;
     QStringList m_savedFiles;

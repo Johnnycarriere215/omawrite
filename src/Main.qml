@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
-import QtQuick.Dialogs as Dialogs
 import QtQuick.Layouts
 import QtQuick.Window
 import "EditorMutations.js" as EditorMutations
@@ -13,18 +12,20 @@ ApplicationWindow {
     minimumWidth: 720
     minimumHeight: 520
     visible: true
-    title: (backend.modified ? "* " : "") + backend.fileName + " - Omawrite"
+    title: (backend.modified ? "* " : "") + backend.fileName + " - " + qsTr("Write")
 
     readonly property bool darkMode: backend.darkMode
     readonly property color pageColor: backend.themeBackground
     readonly property color textColor: backend.themeForeground
     readonly property bool winPalette: Qt.platform.os === "windows"
     readonly property color mutedColor: winPalette ? (darkMode ? "#8FB3AF" : "#aeb1b5") : Qt.tint(textColor, Qt.alpha(pageColor, 0.45))
-    readonly property color panelColor: winPalette ? "#081012" : (darkMode ? Qt.lighter(pageColor, 1.25) : Qt.darker(pageColor, 1.06))
     readonly property color borderColor: winPalette ? "#163A37" : Qt.alpha(backend.themeAccent, 0.3)
     readonly property color faintColor: winPalette ? "#5F7E7B" : Qt.tint(textColor, Qt.alpha(pageColor, 0.6))
     readonly property color selectionFill: backend.themeSelection
     readonly property color selectionTextColor: backend.themeSelectionForeground
+    // The theme's shade for panels, which the search bar, font picker and
+    // tooltips sit on.
+    readonly property color panelColor: winPalette ? "#081012" : backend.themePanelBackground
     // The desktop's text size knob (GNOME's text-scaling-factor, which
     // `omarchy display text size` drives) anchored so its 12px default leaves
     // the app at the sizes it was designed around, times the user's own
@@ -42,12 +43,19 @@ ApplicationWindow {
     property bool closeConfirmed: false
     property bool searchOpen: false
     property bool searchUpdating: false
+    property bool searchReplacing: false
     property var searchMatches: []
     property int searchMatchIndex: -1
     property url pendingOpenUrl
     property string pendingAction: ""
     property bool replaceOpen: false
     property bool awaitingPendingSave: false
+    property int lastWindowVisibility: Window.Windowed
+
+    onVisibilityChanged: {
+        if (visibility !== Window.Hidden && visibility !== Window.Minimized)
+            lastWindowVisibility = visibility;
+    }
 
     Material.theme: darkMode ? Material.Dark : Material.Light
     Material.accent: backend.themeAccent
@@ -226,7 +234,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+I"
         context: Qt.WindowShortcut
-        onActivated: imageFileDialog.open()
+        onActivated: if (typeof filePicker !== "undefined") filePicker.openImage(backend.imageFolder())
     }
 
     Shortcut {
@@ -308,12 +316,13 @@ ApplicationWindow {
         target: backend
 
         function onOpenDialogRequested() {
-            openFileDialog.open();
+            if (typeof filePicker !== "undefined" && filePicker)
+                filePicker.openFile(backend.suggestedOpenDirectory());
         }
 
         function onSaveDialogRequested(suggestedUrl) {
-            saveFileDialog.selectedFile = suggestedUrl;
-            saveFileDialog.open();
+            if (typeof filePicker !== "undefined" && filePicker)
+                filePicker.saveFile(suggestedUrl);
         }
 
         function onSaveSucceeded() {
@@ -323,6 +332,16 @@ ApplicationWindow {
             win.awaitingPendingSave = false;
             if (confirmed && win.pendingAction !== "")
                 win.completePendingAction();
+        }
+
+        // Inserting the file leaves the caret at its end; start at the top.
+        function onFileOpened() {
+            editor.cursorPosition = 0;
+            editorFlick.scrollTo(0);
+            if (win.searchOpen) {
+                win.searchMatchIndex = -1;
+                win.updateSearch(false);
+            }
         }
 
         function onSaveFailed() {
@@ -339,35 +358,36 @@ ApplicationWindow {
         }
     }
 
-    Dialogs.FileDialog {
-        id: openFileDialog
-        title: "Open File"
-        fileMode: Dialogs.FileDialog.OpenFile
-        nameFilters: ["Markdown files (*.md *.markdown)", "All files (*)"]
-        onAccepted: win.requestOpen(selectedFile)
-    }
+    Connections {
+        target: typeof filePicker !== "undefined" ? filePicker : null
 
-    Dialogs.FileDialog {
-        id: imageFileDialog
-        title: "Insert Image"
-        fileMode: Dialogs.FileDialog.OpenFile
-        nameFilters: ["Images (*.png *.jpg *.jpeg *.gif *.webp *.svg *.bmp)", "All files (*)"]
-        onAccepted: {
-            var markdown = backend.imageMarkdownForFile(selectedFile);
+        function onOpenSelected(url) {
+            win.requestOpen(url);
+        }
+
+        function onSaveSelected(url) {
+            backend.saveAs(url);
+        }
+
+        function onImageSelected(url) {
+            var markdown = backend.imageMarkdownForFile(url);
             if (markdown.length > 0)
                 editor.insertImageMarkdown(markdown);
         }
-    }
 
-    Dialogs.FileDialog {
-        id: saveFileDialog
-        title: "Save File"
-        fileMode: Dialogs.FileDialog.SaveFile
-        nameFilters: ["Markdown files (*.md *.markdown)", "All files (*)"]
-        onAccepted: backend.saveAs(selectedFile)
-        onRejected: {
-            win.awaitingPendingSave = false;
-            win.pendingAction = "";
+        function onCancelled(forSave) {
+            if (forSave) {
+                win.awaitingPendingSave = false;
+                win.pendingAction = "";
+            }
+        }
+
+        function onFailed(message, forSave) {
+            if (forSave) {
+                win.awaitingPendingSave = false;
+                win.pendingAction = "";
+            }
+            backend.setStatus(message);
         }
     }
 
@@ -376,10 +396,12 @@ ApplicationWindow {
         objectName: "unsavedChangesDialog"
         fileName: backend.fileName
         darkMode: win.darkMode
+        pageColor: win.pageColor
         textScale: win.textScale
         textColor: win.textColor
         strongTextColor: win.textColor
         activeButtonColor: backend.themeAccent
+        activeButtonLabelColor: backend.themeAccentForeground
         containerWidth: win.width
         containerHeight: win.height
 
@@ -403,10 +425,12 @@ ApplicationWindow {
     ExternalChangeDialog {
         id: externalChangeDialog
         darkMode: win.darkMode
+        pageColor: win.pageColor
         textScale: win.textScale
         textColor: win.textColor
         strongTextColor: win.textColor
         activeButtonColor: backend.themeAccent
+        activeButtonLabelColor: backend.themeAccentForeground
         containerWidth: win.width
         containerHeight: win.height
 
@@ -417,15 +441,21 @@ ApplicationWindow {
     ShortcutsDialog {
         id: shortcutsDialog
         darkMode: win.darkMode
+        pageColor: win.pageColor
         textScale: win.textScale
         textColor: win.textColor
         activeButtonColor: backend.themeAccent
+        activeButtonLabelColor: backend.themeAccentForeground
         containerWidth: win.width
         containerHeight: win.height
     }
 
+    // Right-to-left languages mirror the window; the Translator sets the
+    // application's layout direction.
     Item {
         anchors.fill: parent
+        LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
+        LayoutMirroring.childrenInherit: true
 
         Rectangle {
             anchors.fill: parent
@@ -727,6 +757,12 @@ ApplicationWindow {
                 onCursorPositionChanged: backend.setCaretPosition(cursorPosition)
                 onFontChanged: backend.documentFontChanged()
 
+                // The document's own characters, where `text` turns non-breaking
+                // spaces into spaces; read this for text that is written back.
+                function rawText() {
+                    return backend.documentText();
+                }
+
                 // One edit command, so a single undo takes the change back.
                 function replaceText(start, end, replacement) {
                     backend.replaceRange(start, end, replacement);
@@ -746,9 +782,9 @@ ApplicationWindow {
                     forceActiveFocus();
                     var start = selectionStart;
                     var end = selectionEnd;
-                    var selected = text.slice(start, end);
+                    var selected = rawText().slice(start, end);
                     var url = backend.clipboardUrl();
-                    var label = selected.length > 0 ? selected : "link text";
+                    var label = selected.length > 0 ? selected : qsTr("link text");
                     var markdown = markdownLink(label, url.length > 0 ? url : "https://");
                     var labelLength = escapeMarkdownLinkText(label).length;
                     if (selected.length === 0) {
@@ -768,17 +804,20 @@ ApplicationWindow {
                         replaceSelectionWith("\n");
                         return;
                     }
-                    var lineStart = text.lastIndexOf("\n", cursorPosition - 1) + 1;
-                    var line = text.slice(lineStart, cursorPosition);
-                    if (backend.insideFence(cursorPosition)) {
+                    var start = selectionStart;
+                    var end = selectionEnd;
+                    var docText = text;
+                    var lineStart = start > 0 ? docText.lastIndexOf("\n", start - 1) + 1 : 0;
+                    if (backend.insideFence(start)) {
                         replaceSelectionWith("\n");
                         return;
                     }
+                    // Raw, as its indentation is copied onto the next line.
+                    var line = rawText().slice(lineStart, start);
                     var match = line.match(/^(\s*)([-+*]|\d+[.)]|>+)\s+(.*)$/);
                     if (match) {
                         if (match[3].length === 0) {
-                            EditorMutations.replaceRange(editor, lineStart,
-                                                         cursorPosition, "\n");
+                            EditorMutations.replaceRange(editor, lineStart, end, "\n");
                         } else {
                             var marker = match[2];
                             if (/^\d/.test(marker))
@@ -793,12 +832,10 @@ ApplicationWindow {
                     // that break would only be a gap nobody asked for.
                     // The break lands on what the selection leaves behind, which
                     // is not the caret's line when it was dragged right to left.
-                    var start = selectionStart;
-                    var end = selectionEnd;
-                    var head = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
-                    var lineEnd = text.indexOf("\n", end);
-                    var rest = lineEnd < 0 ? text.slice(end)
-                                           : text.slice(end, lineEnd);
+                    var head = docText.slice(lineStart, start);
+                    var lineEnd = docText.indexOf("\n", end);
+                    var rest = lineEnd < 0 ? docText.slice(end)
+                                           : docText.slice(end, lineEnd);
                     if (/^\s*$/.test(head) && /^\s*$/.test(rest)) {
                         replaceSelectionWith("\n");
                         return;
@@ -825,11 +862,15 @@ ApplicationWindow {
 
                     // A selection that ends at the start of a line leaves it be.
                     // lastIndexOf would read -1 as 0, a newline right there.
-                    var start = selectionStart > 0 ? text.lastIndexOf("\n", selectionStart - 1) + 1 : 0;
-                    var end = text.indexOf("\n", Math.max(start, selectionEnd - 1));
+                    var docText = text;
+                    var start = selectionStart > 0 ? docText.lastIndexOf("\n", selectionStart - 1) + 1 : 0;
+                    var end = docText.indexOf("\n", Math.max(start, selectionEnd - 1));
                     if (end < 0)
-                        end = text.length;
-                    var lines = text.slice(start, end).split("\n");
+                        end = docText.length;
+                    // A line separator breaks a line on screen as a newline does,
+                    // and each line keeps the one it had.
+                    var parts = rawText().slice(start, end).split(/(\n|\u2028)/);
+                    var lines = parts.filter(function(part, i) { return i % 2 === 0; });
                     // The selection starts at an item and holds only lines that
                     // belong to one: other items, blanks, and indented lines.
                     // A fence indented under an item moves along with it whole;
@@ -854,7 +895,9 @@ ApplicationWindow {
                             ? " ".repeat(columns(line) + step) + line.slice(lead.length)
                             : line;
                     });
-                    var nested = moved.join("\n");
+                    var nested = moved.map(function(line, i) {
+                        return i > 0 ? parts[2 * i - 1] + line : line;
+                    }).join("");
                     var from = Math.max(start, selectionStart + moved[0].length - lines[0].length);
                     // Neither end of the selection leaves its line, even when
                     // the indent it sat in is gone.
@@ -893,7 +936,7 @@ ApplicationWindow {
                     if (url === "")
                         return false;
 
-                    var selected = text.slice(start, end);
+                    var selected = rawText().slice(start, end);
                     var leading = selected.match(/^\s*/)[0];
                     var trailing = selected.match(/\s*$/)[0];
                     var linkText = selected.slice(leading.length,
@@ -951,9 +994,10 @@ ApplicationWindow {
                         return false;
 
                     var start = cursorPosition - 2;
-                    var lineEnd = text.indexOf("\n", cursorPosition);
-                    var line = lineEnd < 0 ? text.slice(cursorPosition)
-                                           : text.slice(cursorPosition, lineEnd);
+                    var docText = text;
+                    var lineEnd = docText.indexOf("\n", cursorPosition);
+                    var line = lineEnd < 0 ? docText.slice(cursorPosition)
+                                           : docText.slice(cursorPosition, lineEnd);
                     // Something on the caret's line and the pair above it is a
                     // paragraph break and nothing else, either the one Return
                     // wrote to end a paragraph or the one the writer is now
@@ -964,7 +1008,8 @@ ApplicationWindow {
                         // already in the document. Above a blank line Return
                         // writes a single break too, and so wrote neither of
                         // these.
-                        var above = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
+                        var aboveStart = start > 0 ? docText.lastIndexOf("\n", start - 1) + 1 : 0;
+                        var above = docText.slice(aboveStart, start);
                         if (/^\s*$/.test(above))
                             return false;
                         // Past that the two Returns leave the same text and the
@@ -977,9 +1022,9 @@ ApplicationWindow {
                             return false;
                         // ...and so does the next paragraph, which the pair
                         // would otherwise be pulled up against.
-                        var belowEnd = text.indexOf("\n", lineEnd + 1);
-                        var below = belowEnd < 0 ? text.slice(lineEnd + 1)
-                                                 : text.slice(lineEnd + 1, belowEnd);
+                        var belowEnd = docText.indexOf("\n", lineEnd + 1);
+                        var below = belowEnd < 0 ? docText.slice(lineEnd + 1)
+                                                 : docText.slice(lineEnd + 1, belowEnd);
                         if (!/^\s*$/.test(below))
                             return false;
                     }
@@ -1021,12 +1066,10 @@ ApplicationWindow {
                     } else if (!commandModifier && event.key === Qt.Key_Backspace
                                && deleteParagraphBreakBehindCursor()) {
                         event.accepted = true;
-                    } else if (!commandModifier && !(event.modifiers & Qt.ShiftModifier)
-                               && event.key === Qt.Key_Right) {
+                    } else if (event.matches(StandardKey.MoveToNextChar)) {
                         moveCursorVisibly(1);
                         event.accepted = true;
-                    } else if (!commandModifier && !(event.modifiers & Qt.ShiftModifier)
-                               && event.key === Qt.Key_Left) {
+                    } else if (event.matches(StandardKey.MoveToPreviousChar)) {
                         moveCursorVisibly(-1);
                         event.accepted = true;
                     } else if (!commandModifier
@@ -1047,14 +1090,14 @@ ApplicationWindow {
                     if (win.searchUpdating)
                         return;
                     var contentChanged = backend.editorTextChanged();
-                    if (win.searchOpen && contentChanged)
+                    if (win.searchOpen && contentChanged && !win.searchReplacing)
                         win.updateSearch(false);
                 }
 
                 Text {
                     anchors.left: parent.left
                     anchors.top: parent.top
-                    text: "# Start writing"
+                    text: "# " + qsTr("Start writing")
                     visible: editor.length === 0 && !editor.activeFocus
                     color: win.mutedColor
                     font.family: editor.font.family
@@ -1171,22 +1214,30 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             anchors.leftMargin: 12
             anchors.bottomMargin: 10
-            spacing: 12
-            opacity: 0.75
+            spacing: win.scaledSize(12)
 
+            // Brighter while there are unsaved changes, as in Plain.
             FooterIconButton {
                 objectName: "saveButton"
                 iconName: "save"
-                iconColor: win.mutedColor
-                tooltip: "Save"
+                size: win.scaledSize(16)
+                iconColor: backend.modified ? win.textColor : win.mutedColor
+                opacity: backend.modified ? 0.9 : 0.55
+                tooltip: qsTr("Save")
+                tooltipColor: win.panelColor
+                tooltipTextColor: win.textColor
                 onClicked: backend.save()
             }
 
             FooterIconButton {
                 objectName: "openButton"
                 iconName: "open"
+                size: win.scaledSize(16)
                 iconColor: win.mutedColor
-                tooltip: "Open"
+                opacity: 0.55
+                tooltip: qsTr("Open")
+                tooltipColor: win.panelColor
+                tooltipTextColor: win.textColor
                 onClicked: backend.openDialog()
             }
 
@@ -1194,21 +1245,26 @@ ApplicationWindow {
                 id: fontButton
                 objectName: "fontButton"
                 iconName: "font"
+                size: win.scaledSize(16)
                 iconColor: win.mutedColor
-                tooltip: "Font"
+                opacity: 0.55
+                // Its tooltip would sit on the list it just opened.
+                tooltip: fontPicker.opened ? "" : qsTr("Font")
+                tooltipColor: win.panelColor
+                tooltipTextColor: win.textColor
                 onClicked: fontPicker.opened ? fontPicker.close() : fontPicker.open()
             }
 
             Label {
                 text: backend.status
                 color: win.mutedColor
+                opacity: 0.55
                 font.family: "IBM Plex Mono"
                 font.pixelSize: win.scaledSize(11)
                 visible: text !== ""
                 elide: Text.ElideRight
                 width: Math.min(360, win.width / 3)
-                height: win.scaledSize(16)
-                verticalAlignment: Text.AlignVCenter
+                anchors.verticalCenter: parent.verticalCenter
             }
         }
 
@@ -1218,15 +1274,17 @@ ApplicationWindow {
             // Parented to its button, so a press on the button is not a press
             // outside that closes it only for the click to open it again.
             parent: fontButton
-            x: -8
+            // A popup is not mirrored with its parent, so it opens towards the
+            // window's middle from the footer's end it sits at.
+            x: Qt.application.layoutDirection === Qt.RightToLeft ? fontButton.width - width + 8 : -8
             y: -height - 10
             width: win.scaledSize(320)
             maximumHeight: Math.min(win.scaledSize(440), win.height - 80)
             fonts: backend.availableFonts
             currentFont: backend.editorFont
             defaultFont: "IBM Plex Mono"
-            darkMode: win.darkMode
             textScale: win.textScale
+            panelColor: win.panelColor
             textColor: win.textColor
             mutedColor: win.mutedColor
             highlightColor: backend.themeAccent
@@ -1239,7 +1297,7 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             anchors.rightMargin: 12
             anchors.bottomMargin: 10
-            text: backend.wordCount + (backend.wordCount === 1 ? " Word" : " Words")
+            text: qsTr("%n Words", "", backend.wordCount)
             color: win.mutedColor
             opacity: 0.75
             font.family: "IBM Plex Mono"
@@ -1271,8 +1329,6 @@ ApplicationWindow {
             background: Rectangle {
                 radius: 9
                 color: win.panelColor
-                border.width: 1
-                border.color: win.borderColor
             }
 
             RowLayout {
@@ -1326,7 +1382,7 @@ ApplicationWindow {
 
                     Label {
                         anchors.verticalCenter: replaceField.verticalCenter
-                        text: "Replace with"
+                        text: qsTr("Replace with")
                         visible: win.replaceOpen && replaceField.text.length === 0
                         color: win.mutedColor
                         font.pixelSize: win.scaledSize(17)
@@ -1334,7 +1390,7 @@ ApplicationWindow {
 
                     Label {
                         anchors.verticalCenter: searchField.verticalCenter
-                        text: "Find"
+                        text: qsTr("Find")
                         visible: searchField.text.length === 0
                         color: win.mutedColor
                         font.pixelSize: win.scaledSize(17)
@@ -1357,19 +1413,24 @@ ApplicationWindow {
                     id: replaceCurrentButton
                     objectName: "replaceButton"
                     visible: win.replaceOpen
-                    text: "Replace"
+                    text: qsTr("Replace")
                     onClicked: {
                         win.flushSearch();
                         if (win.searchMatchIndex < 0) return;
                         var start = win.searchMatches[win.searchMatchIndex];
-                        var replacement = replaceField.text;
-                        EditorMutations.replaceRange(editor, start,
-                                                     start + searchField.text.length,
-                                                     replacement);
+                        var inserted;
+                        win.searchReplacing = true;
+                        try {
+                            inserted = EditorMutations.replaceRange(editor, start,
+                                                                    start + searchField.text.length,
+                                                                    replaceField.text);
+                        } finally {
+                            win.searchReplacing = false;
+                        }
                         // Carry on past what was just written, so a replacement
                         // the query also matches is not found again.
                         win.searchMatches = backend.searchMatches(searchField.text);
-                        win.searchMatchIndex = win.matchAtOrAfter(start + replacement.length);
+                        win.searchMatchIndex = win.matchAtOrAfter(start + inserted.length);
                         win.showSearchMatch(true);
                     }
                 }
@@ -1377,23 +1438,12 @@ ApplicationWindow {
                 Button {
                     objectName: "replaceAllButton"
                     visible: win.replaceOpen
-                    text: "All"
+                    text: qsTr("All")
                     onClicked: {
                         win.flushSearch();
                         var query = searchField.text;
-                        var matches = win.searchMatches;
-                        if (query.length === 0 || matches.length === 0) return;
-                        // One replacement over the span of every match, so a
-                        // single undo takes them all back.
-                        var first = matches[0];
-                        var replaced = "";
-                        var position = first;
-                        for (var i = 0; i < matches.length; ++i) {
-                            replaced += editor.text.slice(position, matches[i]) + replaceField.text;
-                            position = matches[i] + query.length;
-                        }
-                        EditorMutations.replaceRange(editor, first, position, replaced);
-                        win.updateSearch(false);
+                        if (query.length === 0 || win.searchMatches.length === 0) return;
+                        backend.replaceAll(query, replaceField.text);
                     }
                 }
 
@@ -1433,6 +1483,9 @@ ApplicationWindow {
         if (geometry.maximized) showMaximized();
     }
 
-    Component.onDestruction: backend.saveWindowGeometry(x, y, width, height, visibility === Window.Maximized)
+    Component.onDestruction: {
+        if (lastWindowVisibility !== Window.FullScreen)
+            backend.saveWindowGeometry(x, y, width, height, lastWindowVisibility === Window.Maximized);
+    }
 
 }
