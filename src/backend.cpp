@@ -1,6 +1,10 @@
 #include "backend.h"
 
+#include <QAbstractTextDocumentLayout>
 #include <QClipboard>
+#include <QDateTime>
+#include <QImage>
+#include <QImageReader>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QColor>
 #include <QCoreApplication>
@@ -57,6 +61,7 @@ constexpr qreal textZoomSteps[] = {0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.
 constexpr int textZoomStepCount = int(std::size(textZoomSteps));
 
 const QString editorFontSetting = QStringLiteral("editor/font");
+const QString savedFilesSetting = QStringLiteral("library/savedFiles");
 
 // Noto ships a separate family per script, which buries every other font in
 // the picker. Offer only the core Latin families; the rest still serve as
@@ -180,6 +185,10 @@ QString Backend::normalizedLinkUrl(const QString &clipboardText) {
 }
 
 Backend::Backend(QObject *parent) : QObject(parent) {
+    m_imagesTimer.setSingleShot(true);
+    m_imagesTimer.setInterval(0);
+    connect(&m_imagesTimer, &QTimer::timeout, this, &Backend::refreshImages);
+
     // A settings file truncated by a crash reads back as an empty value, and
     // both that and a NaN would clamp to the smallest size rather than fall
     // back to the default.
@@ -193,6 +202,8 @@ Backend::Backend(QObject *parent) : QObject(parent) {
     m_editorFont = !savedFont.isEmpty() && QFontDatabase::hasFamily(savedFont)
         ? savedFont
         : defaultEditorFont();
+
+    loadSavedFiles();
 
     const QString stateDirectory = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(stateDirectory);
@@ -285,6 +296,64 @@ QString Backend::fileName() const {
     return name.isEmpty() ? untitledName() : name;
 }
 
+QVariantList Backend::savedFiles() const {
+    QVariantList files;
+    const QString currentPath = m_fileUrl.isLocalFile()
+        ? QFileInfo(m_fileUrl.toLocalFile()).absoluteFilePath() : QString();
+
+    for (const QString &path : m_savedFiles) {
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isFile())
+            continue;
+
+        QVariantMap entry;
+        entry.insert(QStringLiteral("name"), info.fileName());
+        entry.insert(QStringLiteral("folder"), QDir::toNativeSeparators(info.absolutePath()));
+        entry.insert(QStringLiteral("path"), QDir::toNativeSeparators(info.absoluteFilePath()));
+        entry.insert(QStringLiteral("url"), QUrl::fromLocalFile(info.absoluteFilePath()).toString());
+        entry.insert(QStringLiteral("current"), !currentPath.isEmpty()
+                                              && info.absoluteFilePath() == currentPath);
+        files.append(entry);
+    }
+
+    return files;
+}
+
+void Backend::loadSavedFiles() {
+    m_savedFiles.clear();
+    const QStringList stored = QSettings().value(savedFilesSetting).toStringList();
+    for (const QString &path : stored) {
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isFile())
+            continue;
+
+        QString normalized = info.canonicalFilePath();
+        if (normalized.isEmpty())
+            normalized = info.absoluteFilePath();
+        if (!m_savedFiles.contains(normalized))
+            m_savedFiles.append(normalized);
+    }
+}
+
+void Backend::rememberSavedFile(const QUrl &url) {
+    if (!url.isLocalFile())
+        return;
+
+    const QFileInfo info(url.toLocalFile());
+    QString path = info.canonicalFilePath();
+    if (path.isEmpty())
+        path = info.absoluteFilePath();
+    if (path.isEmpty())
+        return;
+
+    if (m_savedFiles.value(0) != path) {
+        m_savedFiles.removeAll(path);
+        m_savedFiles.prepend(path);
+        QSettings().setValue(savedFilesSetting, m_savedFiles);
+    }
+    emit savedFilesChanged();
+}
+
 void Backend::setDarkMode(bool darkMode) {
     m_systemDarkMode = darkMode;
     loadOmarchyTheme();
@@ -354,6 +423,14 @@ void Backend::attachDocument(QObject *textDocument) {
     m_highlighter->setTheme(m_darkMode, m_themeBackground, m_themeForeground, m_themeAccent,
                             m_themePanelBackground);
     m_highlighter->setCaret(m_caretPosition);
+    updateImageContext();
+    if (QAbstractTextDocumentLayout *layout = m_document->documentLayout()) {
+        connect(layout, &QAbstractTextDocumentLayout::documentSizeChanged, this, [this]() {
+            updateImageContext();
+            scheduleImages();
+        });
+        connect(layout, &QAbstractTextDocumentLayout::update, this, &Backend::scheduleImages);
+    }
 
     connect(m_document, &QTextDocument::contentsChange, this,
             [this](int position, int, int charsAdded) {
@@ -410,6 +487,7 @@ void Backend::open(const QUrl &url) {
     setKnownFileContents(decoded.contents, decoded.text);
     m_autoSaveSuspended = false;
     setFileUrl(url);
+    rememberSavedFile(url);
     watchCurrentFile();
     setModified(false);
     if (decoded.savesUnchanged) {
@@ -946,6 +1024,8 @@ void Backend::setFileUrl(const QUrl &url) {
 
     m_fileUrl = url;
     emit fileUrlChanged();
+    emit savedFilesChanged();
+    updateImageContext();
 }
 
 void Backend::setModified(bool modified) {
@@ -1003,6 +1083,7 @@ void Backend::saveTo(const QUrl &url) {
     m_autoSaveSuspended = false;
     m_autoSaveTimer.stop();
     setFileUrl(url);
+    rememberSavedFile(url);
     watchCurrentFile();
     QSettings().setValue(lastSaveDirectorySetting,
                          QFileInfo(url.toLocalFile()).absolutePath());
@@ -1203,6 +1284,37 @@ QString Backend::tomlValue(const QString &text) {
 }
 
 void Backend::loadOmarchyTheme() {
+#ifdef Q_OS_WIN
+    const bool wasDark = m_darkMode;
+    const QStringList previousColors{m_themeBackground, m_themeForeground, m_themeAccent,
+                                     m_themeSelection, m_themeSelectionForeground,
+                                     m_themeCodeBackground};
+
+    // WorkspaceOS bar / Geometry Dash wallpaper palette. Keep the writing page
+    // near-black so the cyan accent and teal hairlines carry the theme without
+    // competing with the document.
+    m_darkMode = true;
+    m_themeBackground = QStringLiteral("#05080A");
+    m_themeForeground = QStringLiteral("#E8F8F5");
+    m_themeAccent = QStringLiteral("#00E0CF");
+    m_themeSelection = QStringLiteral("#4000E0CF");
+    m_themeSelectionForeground = QStringLiteral("#F2FFFD");
+    m_themeCodeBackground = QStringLiteral("#081012");
+
+    if (m_highlighter) {
+        m_highlighter->setTheme(m_darkMode, m_themeBackground, m_themeForeground,
+                                m_themeAccent, m_themeCodeBackground);
+    }
+
+    if (m_darkMode != wasDark)
+        emit darkModeChanged();
+    const QStringList colors{m_themeBackground, m_themeForeground, m_themeAccent,
+                             m_themeSelection, m_themeSelectionForeground,
+                             m_themeCodeBackground};
+    if (colors != previousColors)
+        emit themeColorsChanged();
+    return;
+#else
     const QString colorsPath = QDir::homePath()
         + QStringLiteral("/.local/state/omarchy/current/theme/colors.toml");
     QString themeMode;
@@ -1315,6 +1427,7 @@ void Backend::loadOmarchyTheme() {
                              m_themePanelBackground};
     if (colors != previousColors)
         emit themeColorsChanged();
+#endif
 }
 
 void Backend::watchOmarchyTheme() {
@@ -1486,4 +1599,120 @@ void Backend::reapplyTypographyToChange() {
     cursor.mergeBlockFormat(lineHeightFormat());
     cursor.endEditBlock();
     m_formattingTypography = false;
+}
+
+// ---- Images -----------------------------------------------------------------
+
+QString Backend::imageBaseDir() const {
+    return m_fileUrl.isLocalFile() ? QFileInfo(m_fileUrl.toLocalFile()).absolutePath() : QString();
+}
+
+void Backend::updateImageContext() {
+    if (!m_highlighter || !m_document)
+        return;
+    const qreal textWidth = m_document->textWidth();
+    const qreal width = textWidth > 0 ? textWidth - 2 * m_document->documentMargin() : 640;
+    m_highlighter->setImageContext(imageBaseDir(), width);
+}
+
+void Backend::scheduleImages() {
+    if (!m_imagesTimer.isActive())
+        m_imagesTimer.start();
+}
+
+void Backend::refreshImages() {
+    QVariantList images;
+    QAbstractTextDocumentLayout *layout = m_document ? m_document->documentLayout() : nullptr;
+    if (layout) {
+        for (QTextBlock block = m_document->begin(); block.isValid(); block = block.next()) {
+            auto *data = dynamic_cast<ImageBlockData *>(block.userData());
+            if (!data)
+                continue;
+            const QRectF rect = layout->blockBoundingRect(block);
+            QVariantMap image;
+            image.insert(QStringLiteral("source"), QUrl::fromLocalFile(data->path));
+            image.insert(QStringLiteral("x"), rect.x());
+            image.insert(QStringLiteral("y"), rect.y());
+            image.insert(QStringLiteral("rowHeight"), rect.height());
+            image.insert(QStringLiteral("width"), data->size.width());
+            image.insert(QStringLiteral("height"), data->size.height());
+            images.append(image);
+        }
+    }
+    if (images == m_images)
+        return;
+    m_images = images;
+    emit imagesChanged();
+}
+
+bool Backend::isImageFile(const QUrl &url) const {
+    if (!url.isLocalFile())
+        return false;
+    const QByteArray format = QImageReader::imageFormat(url.toLocalFile());
+    return !format.isEmpty();
+}
+
+static QString imageMarkdown(const QString &destination) {
+    const bool needsBrackets = destination.contains(QLatin1Char(' '))
+        || destination.contains(QLatin1Char('(')) || destination.contains(QLatin1Char(')'));
+    return QStringLiteral("![](%1)").arg(needsBrackets ? QLatin1Char('<') + destination + QLatin1Char('>')
+                                                       : destination);
+}
+
+QString Backend::imageMarkdownForFile(const QUrl &url) const {
+    if (!url.isLocalFile())
+        return QString();
+    const QString path = QFileInfo(url.toLocalFile()).absoluteFilePath();
+    const QString base = imageBaseDir();
+    if (!base.isEmpty()) {
+        const QString relative = QDir(base).relativeFilePath(path);
+        if (!relative.startsWith(QLatin1String("..")))
+            return imageMarkdown(relative);
+    }
+    return imageMarkdown(path);
+}
+
+QString Backend::pasteImageMarkdown() {
+    const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
+    if (!mime)
+        return QString();
+
+    // Image files copied in a file manager.
+    if (mime->hasUrls()) {
+        QStringList lines;
+        for (const QUrl &url : mime->urls()) {
+            if (isImageFile(url))
+                lines << imageMarkdownForFile(url);
+        }
+        if (!lines.isEmpty())
+            return lines.join(QLatin1Char('\n'));
+    }
+    if (!mime->hasImage() || (mime->hasText() && !mime->text().trimmed().isEmpty()))
+        return QString();
+    const QImage image = qvariant_cast<QImage>(mime->imageData());
+    if (image.isNull())
+        return QString();
+
+    const QString base = imageBaseDir();
+    const QString folder = !base.isEmpty()
+        ? QDir(base).filePath(QStringLiteral("images"))
+        : QDir(QStandardPaths::writableLocation(QStandardPaths::PicturesLocation))
+              .filePath(QStringLiteral("Omawrite"));
+    if (!QDir().mkpath(folder)) {
+        setStatus(QStringLiteral("Could not create %1 for the pasted image.").arg(folder));
+        return QString();
+    }
+    const QString stem = m_fileUrl.isLocalFile() ? QFileInfo(m_fileUrl.toLocalFile()).completeBaseName()
+                                                 : QStringLiteral("pasted");
+    QString path = QDir(folder).filePath(QStringLiteral("%1-%2.png")
+        .arg(stem, QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))));
+    for (int i = 2; QFileInfo::exists(path); ++i)
+        path = QDir(folder).filePath(QStringLiteral("%1-%2-%3.png")
+            .arg(stem, QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")))
+            .arg(i));
+    if (!image.save(path, "PNG")) {
+        setStatus(QStringLiteral("Could not save the pasted image."));
+        return QString();
+    }
+    return imageMarkdownForFile(QUrl::fromLocalFile(path));
 }

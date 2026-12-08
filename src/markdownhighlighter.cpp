@@ -2,6 +2,10 @@
 
 #include <QAbstractTextDocumentLayout>
 #include <QColor>
+#include <QDir>
+#include <QFileInfo>
+#include <QImageReader>
+#include <QUrl>
 #include <QFont>
 #include <QFontMetricsF>
 #include <QTextBlock>
@@ -236,6 +240,9 @@ void MarkdownHighlighter::rebuildFormats() {
 }
 
 void MarkdownHighlighter::highlightBlock(const QString &text) {
+    // Image data is only kept while the block is drawn as a picture.
+    setCurrentBlockUserData(nullptr);
+
     // A fenced run of code is literal from its opening fence through its
     // closing one, so no markup runs inside it. The state rides from block to
     // block, and Qt rehighlights the rest of the document when it changes.
@@ -259,6 +266,11 @@ void MarkdownHighlighter::highlightBlock(const QString &text) {
         return;
     }
     setCurrentBlockState(Prose);
+
+    if (highlightImage(text)) {
+        highlightSearch(text);
+        return;
+    }
 
     if (!text.isEmpty()) {
         highlightMarkers(text);
@@ -445,10 +457,17 @@ void MarkdownHighlighter::highlightMarkers(const QString &text) {
         static const QRegularExpression headingRe(QStringLiteral("^(#{1,6})(\\s+)(.*)$"));
         const QRegularExpressionMatch heading = headingRe.match(text);
         if (heading.hasMatch()) {
+            // Live preview: hide "# " unless the caret is on this line, and
+            // size the heading by its level like a word processor would.
+            const bool caretHere = !m_caret.isNull() && m_caret.block() == currentBlock();
             setFormat(0, heading.capturedLength(1) + heading.capturedLength(2),
-                      m_markerFormat);
-            setFormat(heading.capturedStart(3), heading.capturedLength(3),
-                      m_headingFormat);
+                      caretHere ? m_markerFormat : m_hiddenMarkerFormat);
+            QTextCharFormat sized = m_headingFormat;
+            const qreal base = document() ? document()->defaultFont().pointSizeF() : -1;
+            static const qreal scale[] = {1.0, 1.6, 1.4, 1.25, 1.12, 1.05, 1.0};
+            if (base > 0)
+                sized.setFontPointSize(base * scale[qBound(1, int(heading.capturedLength(1)), 6)]);
+            setFormat(heading.capturedStart(3), heading.capturedLength(3), sized);
             return;
         }
     }
@@ -530,9 +549,11 @@ void MarkdownHighlighter::highlightInline(const QString &text) {
     const int caret = !m_caret.isNull() && m_caret.block() == currentBlock()
         ? m_caret.positionInBlock() : -1;
     for (const InlineMarkup &item : markup) {
-        const bool atCaret = caret >= item.markers[0].start
-            && caret <= item.markers[1].start + item.markers[1].length;
         for (const Span &marker : item.markers) {
+            // Live preview: a marker shows only while the caret sits within
+            // the marker characters themselves, so styled text reads as plain
+            // styled text even while you type inside it.
+            const bool atCaret = caret > marker.start && caret < marker.start + marker.length;
             if (!atCaret) {
                 setFormat(marker.start, marker.length, m_hiddenMarkerFormat);
                 continue;
@@ -730,4 +751,108 @@ QString MarkdownHighlighter::linkUrlAt(const QString &text, int position) {
             .replace(escapedPunctuation, QStringLiteral("\\1"));
     }
     return {};
+}
+
+// ---- Images -----------------------------------------------------------------
+
+void MarkdownHighlighter::setImageContext(const QString &baseDir, qreal maxWidth) {
+    maxWidth = qMax<qreal>(80, maxWidth);
+    if (baseDir == m_imageBaseDir && qAbs(maxWidth - m_imageMaxWidth) < 1)
+        return;
+    if (baseDir != m_imageBaseDir)
+        m_imageSizes.clear();
+    m_imageBaseDir = baseDir;
+    m_imageMaxWidth = maxWidth;
+    rehighlightAll();
+}
+
+QString MarkdownHighlighter::imageDestination(const QString &text) {
+    static const QRegularExpression imageRe(QStringLiteral(
+        "^\\s*!\\[[^\\]]*\\]\\(\\s*(<[^>]*>|[^\\s)]+)(?:\\s+\"[^\"]*\")?\\s*\\)\\s*$"));
+    const QRegularExpressionMatch match = imageRe.match(text);
+    if (!match.hasMatch())
+        return QString();
+    QString destination = match.captured(1);
+    if (destination.startsWith(QLatin1Char('<')))
+        destination = destination.mid(1, destination.length() - 2);
+    return QUrl::fromPercentEncoding(destination.trimmed().toUtf8());
+}
+
+QString MarkdownHighlighter::resolveImagePath(const QString &destination, const QString &baseDir) {
+    if (destination.isEmpty())
+        return QString();
+    if (destination.startsWith(QLatin1String("file:")))
+        return QUrl(destination).toLocalFile();
+    if (destination.contains(QLatin1String("://")))
+        return QString();   // web images are not fetched
+    if (destination.startsWith(QLatin1String("~/")))
+        return QDir::home().filePath(destination.mid(2));
+    if (QDir::isAbsolutePath(destination))
+        return QDir::cleanPath(destination);
+    if (baseDir.isEmpty())
+        return QString();
+    return QDir::cleanPath(QDir(baseDir).filePath(destination));
+}
+
+QSize MarkdownHighlighter::imageSize(const QString &path) {
+    const QFileInfo info(path);
+    const QString key = path + QLatin1Char('|') + QString::number(info.lastModified().toMSecsSinceEpoch());
+    auto it = m_imageSizes.constFind(key);
+    if (it != m_imageSizes.constEnd())
+        return *it;
+    QSize size;
+    if (info.isFile()) {
+        QImageReader reader(path);
+        reader.setAutoTransform(true);
+        size = reader.size();
+        if (size.isValid() && (reader.transformation() & QImageIOHandler::TransformationRotate90))
+            size.transpose();
+    }
+    m_imageSizes.insert(key, size);
+    return size;
+}
+
+// A line holding only "![alt](path)" is drawn as the picture, unless the caret
+// is on it, which shows the text so it can be edited. The text is hidden and
+// its first character made tall enough to leave room; Backend draws the image
+// in that room.
+bool MarkdownHighlighter::highlightImage(const QString &text) {
+    if (!text.contains(QLatin1String("![")))
+        return false;
+    if (!m_caret.isNull() && m_caret.block() == currentBlock())
+        return false;
+    const QString path = resolveImagePath(imageDestination(text), m_imageBaseDir);
+    if (path.isEmpty())
+        return false;
+    const QSize natural = imageSize(path);
+    if (!natural.isValid() || natural.isEmpty())
+        return false;
+
+    qreal width = qMin<qreal>(natural.width(), m_imageMaxWidth);
+    qreal height = natural.height() * width / natural.width();
+    const qreal maxHeight = 560;
+    if (height > maxHeight) {
+        width *= maxHeight / height;
+        height = maxHeight;
+    }
+    setCurrentBlockUserData(new ImageBlockData(path, QSizeF(width, height)));
+    setFormat(0, text.length(), m_hiddenMarkerFormat);
+
+    // Room for the picture: one invisible character whose line is that tall.
+    const QTextBlockFormat block = currentBlock().blockFormat();
+    const qreal percent = block.lineHeightType() == QTextBlockFormat::ProportionalHeight
+        ? block.lineHeight() / 100.0 : 1.0;
+    QFont probe = document() ? document()->defaultFont() : QFont();
+    probe.setPixelSize(100);
+    const qreal perPixel = QFontMetricsF(probe).height() / 100.0;
+    const int pixelSize = qMax(1, int((height + 16) / (perPixel * qMax(percent, 0.1)) + 0.5));
+    probe.setPixelSize(pixelSize);
+
+    QTextCharFormat spacer = m_hiddenMarkerFormat;
+    spacer.clearProperty(QTextFormat::FontPointSize);
+    spacer.setProperty(QTextFormat::FontPixelSize, pixelSize);
+    spacer.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+    spacer.setFontLetterSpacing(-QFontMetricsF(probe).horizontalAdvance(text.at(0)));
+    setFormat(0, 1, spacer);
+    return true;
 }

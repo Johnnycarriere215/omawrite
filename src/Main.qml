@@ -17,12 +17,15 @@ ApplicationWindow {
     readonly property bool darkMode: backend.darkMode
     readonly property color pageColor: backend.themeBackground
     readonly property color textColor: backend.themeForeground
-    readonly property color mutedColor: darkMode ? "#909191" : "#aeb1b5"
+    readonly property bool winPalette: Qt.platform.os === "windows"
+    readonly property color mutedColor: winPalette ? (darkMode ? "#8FB3AF" : "#aeb1b5") : Qt.tint(textColor, Qt.alpha(pageColor, 0.45))
+    readonly property color borderColor: winPalette ? "#163A37" : Qt.alpha(backend.themeAccent, 0.3)
+    readonly property color faintColor: winPalette ? "#5F7E7B" : Qt.tint(textColor, Qt.alpha(pageColor, 0.6))
     readonly property color selectionFill: backend.themeSelection
     readonly property color selectionTextColor: backend.themeSelectionForeground
     // The theme's shade for panels, which the search bar, font picker and
     // tooltips sit on.
-    readonly property color panelColor: backend.themePanelBackground
+    readonly property color panelColor: winPalette ? "#081012" : backend.themePanelBackground
     // The desktop's text size knob (GNOME's text-scaling-factor, which
     // `omarchy display text size` drives) anchored so its 12px default leaves
     // the app at the sizes it was designed around, times the user's own
@@ -30,12 +33,13 @@ ApplicationWindow {
     readonly property real textScale: backend.textScale
     readonly property int editorFontPixelSize: scaledSize(20)
     readonly property int footerHeight: scaledSize(32)
+    readonly property int sidebarWidth: 214
     // Never wider than the Flickable's viewport, whatever the floor asks for:
     // a tiling compositor can resize the window below its minimum width.
     readonly property int editorWidth: Math.min(
         Math.round(writerFontMetrics.averageCharacterWidth * 65),
-        Math.max(360, width - Math.round(writerFontMetrics.averageCharacterWidth * 20)),
-        Math.max(0, width - 48))
+        Math.max(360, width - sidebarWidth - Math.round(writerFontMetrics.averageCharacterWidth * 20)),
+        Math.max(0, width - sidebarWidth - 48))
     property bool closeConfirmed: false
     property bool searchOpen: false
     property bool searchUpdating: false
@@ -228,6 +232,12 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+Shift+I"
+        context: Qt.WindowShortcut
+        onActivated: if (typeof filePicker !== "undefined") filePicker.openImage(backend.imageFolder())
+    }
+
+    Shortcut {
         sequences: ["Ctrl+?", "Ctrl+/", "F1"]
         onActivated: shortcutsDialog.open()
     }
@@ -359,6 +369,12 @@ ApplicationWindow {
             backend.saveAs(url);
         }
 
+        function onImageSelected(url) {
+            var markdown = backend.imageMarkdownForFile(url);
+            if (markdown.length > 0)
+                editor.insertImageMarkdown(markdown);
+        }
+
         function onCancelled(forSave) {
             if (forSave) {
                 win.awaitingPendingSave = false;
@@ -441,10 +457,49 @@ ApplicationWindow {
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
 
+        Rectangle {
+            anchors.fill: parent
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: win.winPalette ? "#07110F" : win.pageColor }
+                GradientStop { position: 0.45; color: win.pageColor }
+                GradientStop { position: 1.0; color: win.winPalette ? "#040708" : win.pageColor }
+            }
+        }
+
+        // A single cyan hairline, like the top edge of the WorkspaceOS bar.
+        Rectangle {
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: 1
+            color: backend.themeAccent
+            opacity: 0.45
+        }
+
+        SavedFilesSidebar {
+            id: savedFilesSidebar
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            width: win.sidebarWidth
+            files: backend.savedFiles
+            textScale: win.textScale
+            textColor: win.textColor
+            mutedColor: win.mutedColor
+            panelColor: win.panelColor
+            borderColor: win.borderColor
+            accentColor: backend.themeAccent
+            onFileActivated: function(fileUrl) { win.requestOpen(fileUrl); }
+            onOpenRequested: backend.openDialog()
+        }
+
         Flickable {
             id: editorFlick
             objectName: "editorScroll"
-            anchors.fill: parent
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.left: savedFilesSidebar.right
+            anchors.right: parent.right
             anchors.leftMargin: 24
             anchors.rightMargin: 24
             // Inset the scrolling area by the footer strip at both ends, so
@@ -696,7 +751,7 @@ ApplicationWindow {
                 renderType: Screen.devicePixelRatio % 1 === 0 ? TextEdit.NativeRendering : TextEdit.QtRendering
                 cursorDelegate: Rectangle {
                     width: 1
-                    color: win.textColor
+                    color: backend.themeAccent
                 }
                 onCursorRectangleChanged: editorFlick.ensureCursorVisible()
                 onCursorPositionChanged: backend.setCaretPosition(cursorPosition)
@@ -893,6 +948,14 @@ ApplicationWindow {
                     return true;
                 }
 
+                // Puts an image line on its own line, so it shows as a picture.
+                function insertImageMarkdown(markdown) {
+                    forceActiveFocus();
+                    var start = selectionStart;
+                    var before = start > 0 ? text.charAt(start - 1) : "\n";
+                    replaceSelectionWith((before === "\n" ? "" : "\n") + markdown + "\n");
+                }
+
                 function pasteClipboardAsPlainText() {
                     var pastedText = backend.clipboardText();
                     if (pastedText.length > 0)
@@ -980,7 +1043,10 @@ ApplicationWindow {
                         && (event.modifiers & Qt.ShiftModifier)
                         && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier));
                     if (pasteKey || shiftInsert) {
-                        if (!pasteClipboardUrlAsMarkdownLink())
+                        var imageMarkdown = backend.pasteImageMarkdown();
+                        if (imageMarkdown.length > 0)
+                            insertImageMarkdown(imageMarkdown);
+                        else if (!pasteClipboardUrlAsMarkdownLink())
                             pasteClipboardAsPlainText();
                         event.accepted = true;
                         return;
@@ -1093,6 +1159,48 @@ ApplicationWindow {
                     width: Math.min(implicitWidth, win.width - 32)
                 }
 
+                // Pictures for lines that are just "![alt](path)"; the line
+                // itself is hidden and made tall enough to hold them.
+                Repeater {
+                    model: backend.images
+                    delegate: Image {
+                        objectName: "editorImage"
+                        x: modelData.x
+                        y: modelData.y + Math.max(0, (modelData.rowHeight - modelData.height) / 2)
+                        width: modelData.width
+                        height: modelData.height
+                        source: modelData.source
+                        sourceSize.width: Math.ceil(modelData.width * Screen.devicePixelRatio)
+                        fillMode: Image.PreserveAspectFit
+                        asynchronous: true
+                        smooth: true
+                        mipmap: true
+                    }
+                }
+
+                // Drop image files to add them at that spot.
+                DropArea {
+                    anchors.fill: parent
+                    onEntered: function(drag) {
+                        var ok = false;
+                        for (var i = 0; i < drag.urls.length; i++)
+                            ok = ok || backend.isImageFile(drag.urls[i]);
+                        drag.accepted = ok;
+                    }
+                    onDropped: function(drop) {
+                        var lines = [];
+                        for (var i = 0; i < drop.urls.length; i++) {
+                            if (backend.isImageFile(drop.urls[i]))
+                                lines.push(backend.imageMarkdownForFile(drop.urls[i]));
+                        }
+                        if (lines.length === 0)
+                            return;
+                        editor.cursorPosition = editor.positionAt(drop.x, drop.y);
+                        editor.insertImageMarkdown(lines.join("\n"));
+                        drop.accept(Qt.CopyAction);
+                    }
+                }
+
                 Component.onCompleted: {
                     backend.attachDocument(textDocument);
                     forceActiveFocus();
@@ -1102,7 +1210,7 @@ ApplicationWindow {
 
         Row {
             id: footerStatus
-            anchors.left: parent.left
+            anchors.left: savedFilesSidebar.right
             anchors.bottom: parent.bottom
             anchors.leftMargin: 12
             anchors.bottomMargin: 10
@@ -1199,7 +1307,7 @@ ApplicationWindow {
 
         Pane {
             anchors.top: parent.top
-            anchors.left: parent.left
+            anchors.left: savedFilesSidebar.right
             anchors.right: parent.right
             anchors.topMargin: 12
             anchors.leftMargin: 12
@@ -1342,7 +1450,7 @@ ApplicationWindow {
                 Rectangle {
                     Layout.preferredWidth: 1
                     Layout.preferredHeight: 34
-                    color: win.darkMode ? "#6f6f62" : "#d5d56e"
+                    color: win.borderColor
                 }
 
                 SearchIconButton {

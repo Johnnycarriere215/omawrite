@@ -123,6 +123,22 @@ void PortalFilePicker::openFile(const QString &folder) {
     requestFile(QStringLiteral("OpenFile"), tr("Open File"), options, Action::Open);
 }
 
+void PortalFilePicker::openImage(const QString &folder) {
+    const PortalFileFilter images{tr("Images"),
+        {{0, QStringLiteral("*.png")}, {0, QStringLiteral("*.jpg")}, {0, QStringLiteral("*.jpeg")},
+         {0, QStringLiteral("*.gif")}, {0, QStringLiteral("*.webp")}, {0, QStringLiteral("*.svg")},
+         {0, QStringLiteral("*.bmp")}}};
+    const PortalFileFilters filters{images, {tr("All files"), {{0, QStringLiteral("*")}}}};
+    QVariantMap options;
+    options.insert(QStringLiteral("accept_label"), tr("Insert"));
+    options.insert(QStringLiteral("modal"), true);
+    options.insert(QStringLiteral("multiple"), false);
+    options.insert(QStringLiteral("current_folder"), portalPathBytes(existingFolderOrHome(folder)));
+    options.insert(QStringLiteral("filters"), QVariant::fromValue(filters));
+    options.insert(QStringLiteral("current_filter"), QVariant::fromValue(images));
+    requestFile(QStringLiteral("OpenFile"), tr("Insert Image"), options, Action::Image);
+}
+
 void PortalFilePicker::saveFile(const QUrl &suggestedUrl) {
     const QString fallbackName = tr("Untitled") + QStringLiteral(".md");
     const QFileInfo target(suggestedUrl.isLocalFile()
@@ -257,6 +273,8 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
         emit openSelected(url);
     else if (action == Action::Save)
         emit saveSelected(url);
+    else if (action == Action::Image)
+        emit imageSelected(url);
 }
 
 void PortalFilePicker::clearPending() {

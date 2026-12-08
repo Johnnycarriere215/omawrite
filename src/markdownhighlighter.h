@@ -1,9 +1,22 @@
 #pragma once
 
+#include <QHash>
 #include <QRegularExpression>
+#include <QSize>
+#include <QSizeF>
 #include <QSyntaxHighlighter>
+#include <QTextBlockUserData>
 #include <QTextCharFormat>
 #include <QTextCursor>
+
+// Set on a block that shows an image instead of its "![alt](path)" text.
+// Backend reads it to place the picture over the room the block makes for it.
+class ImageBlockData : public QTextBlockUserData {
+public:
+    ImageBlockData(const QString &path, const QSizeF &size) : path(path), size(size) {}
+    QString path;
+    QSizeF size;
+};
 
 class MarkdownHighlighter : public QSyntaxHighlighter {
     Q_OBJECT
@@ -17,6 +30,16 @@ public:
     void clearCurrentMatch();
     void setCaret(int position);
     void refreshFont();
+    // Where relative image paths start from (the open file's folder), and the
+    // widest an image may be drawn. Rehighlights when either changes.
+    void setImageContext(const QString &baseDir, qreal maxWidth);
+
+    // The destination of a line that is only an image, "![alt](path)", or an
+    // empty string. Angle brackets are dropped and %20-style escapes decoded.
+    static QString imageDestination(const QString &text);
+    // An absolute local path for an image destination, or empty when it can't
+    // be shown (a web address, or a relative path with no folder to start from).
+    static QString resolveImagePath(const QString &destination, const QString &baseDir);
 
     struct Span {
         int start;
@@ -78,6 +101,8 @@ private:
     void highlightMarkers(const QString &text);
     void highlightInline(const QString &text);
     void highlightSearch(const QString &text);
+    bool highlightImage(const QString &text);
+    QSize imageSize(const QString &path);
 
     bool m_darkMode = true;
     QString m_customBackground;
@@ -103,5 +128,8 @@ private:
     // so they can be seen and edited.
     QTextCursor m_caret;
     QTextCharFormat m_searchFormat;
+    QString m_imageBaseDir;
+    qreal m_imageMaxWidth = 640;
+    QHash<QString, QSize> m_imageSizes;
     QTextCharFormat m_currentSearchFormat;
 };

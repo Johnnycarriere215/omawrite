@@ -335,6 +335,25 @@ class OmawriteTest : public QObject {
     Q_OBJECT
 
 private slots:
+    void imageLinesAreRecognized() {
+        QCOMPARE(MarkdownHighlighter::imageDestination(QStringLiteral("![cell](images/cell.png)")),
+                 QStringLiteral("images/cell.png"));
+        QCOMPARE(MarkdownHighlighter::imageDestination(QStringLiteral("  ![](<my pics/a b.png>)  ")),
+                 QStringLiteral("my pics/a b.png"));
+        QCOMPARE(MarkdownHighlighter::imageDestination(QStringLiteral("![x](a%20b.jpg \"title\")")),
+                 QStringLiteral("a b.jpg"));
+        // Only a line that is just an image becomes a picture.
+        QVERIFY(MarkdownHighlighter::imageDestination(QStringLiteral("see ![x](a.png) here")).isEmpty());
+        QVERIFY(MarkdownHighlighter::imageDestination(QStringLiteral("[x](a.png)")).isEmpty());
+
+        QCOMPARE(MarkdownHighlighter::resolveImagePath(QStringLiteral("img/a.png"), QStringLiteral("/notes")),
+                 QStringLiteral("/notes/img/a.png"));
+        QCOMPARE(MarkdownHighlighter::resolveImagePath(QStringLiteral("/abs/a.png"), QStringLiteral("/notes")),
+                 QStringLiteral("/abs/a.png"));
+        QVERIFY(MarkdownHighlighter::resolveImagePath(QStringLiteral("https://x.org/a.png"), QStringLiteral("/n")).isEmpty());
+        QVERIFY(MarkdownHighlighter::resolveImagePath(QStringLiteral("a.png"), QString()).isEmpty());
+    }
+
     void initTestCase() {
         QStandardPaths::setTestModeEnabled(true);
         QVERIFY(m_settingsDirectory.isValid());
@@ -1707,29 +1726,36 @@ private slots:
     }
 
     void showsMarkersAroundTheCaret() {
+        // Live preview: a marker shows only while the caret sits inside its
+        // own characters, so styled text reads as styled even while editing it.
         const QString text = QStringLiteral("a **b** c");
-        // Away from the bold, its markers stay hidden.
-        for (int caret : {0, 1, 8, 9}) {
+        for (int caret : {0, 1, 2, 4, 5, 7, 8, 9}) {
             const auto formats = highlightedFormats(text, caret);
             for (int i : {2, 3, 5, 6})
                 QCOMPARE(formats.at(i).fontPointSize(), 1.0);
+            QCOMPARE(formats.at(4).fontWeight(), int(QFont::Bold));
         }
-        // In it or against either end, they show, still in the marker colour.
-        for (int caret : {2, 3, 4, 5, 7}) {
-            const auto formats = highlightedFormats(text, caret);
+        // Inside one marker, that marker shows, in the marker colour; the other stays hidden.
+        const QList<QPair<int, QList<int>>> cases{{3, {2, 3}}, {6, {5, 6}}};
+        for (const auto &c : cases) {
+            const auto formats = highlightedFormats(text, c.first);
             for (int i : {2, 3, 5, 6}) {
-                QVERIFY(formats.at(i).fontPointSize() != 1.0);
-                QCOMPARE(formats.at(i).foreground().color(), QColor(QStringLiteral("#4f525a")));
+                if (c.second.contains(i)) {
+                    QVERIFY(formats.at(i).fontPointSize() != 1.0);
+                    QCOMPARE(formats.at(i).foreground().color(), QColor(QStringLiteral("#4f525a")));
+                } else {
+                    QCOMPARE(formats.at(i).fontPointSize(), 1.0);
+                }
             }
             QCOMPARE(formats.at(4).fontWeight(), int(QFont::Bold));
         }
 
-        // Everything the caret sits in shows, and nothing beside it.
+        // Only the marker the caret is in shows, not the ones around it.
         const QString nested = QStringLiteral("*a __b__ c* _d_");
-        const auto formats = highlightedFormats(nested, 5);
-        for (int i : {0, 3, 4, 6, 7, 10})
+        const auto formats = highlightedFormats(nested, 4);
+        for (int i : {3, 4})
             QVERIFY(formats.at(i).fontPointSize() != 1.0);
-        for (int i : {12, 14})
+        for (int i : {0, 6, 7, 10, 12, 14})
             QCOMPARE(formats.at(i).fontPointSize(), 1.0);
 
         // Moving to another line hides them again there.
@@ -1753,10 +1779,11 @@ private slots:
             }
             return qreal(-1);
         };
-        multiHighlighter.setCaret(2);
+        // (Inside each opening "**": between its two asterisks.)
+        multiHighlighter.setCaret(1);
         QVERIFY(pointSizeAt(0) != 1.0);
         QCOMPARE(pointSizeAt(6), 1.0);
-        multiHighlighter.setCaret(8);
+        multiHighlighter.setCaret(7);
         QCOMPARE(pointSizeAt(0), 1.0);
         QVERIFY(pointSizeAt(6) != 1.0);
     }

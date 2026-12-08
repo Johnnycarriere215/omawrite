@@ -11,8 +11,8 @@ Popup {
     property real textScale: 1
     property color panelColor: "#22221f"
     property color textColor: "#d0d0d0"
-    property color mutedColor: "#909191"
-    property color highlightColor: "#428bca"
+    property color mutedColor: "#8FB3AF"
+    property color highlightColor: "#00E0CF"
     property real maximumHeight: 440
 
     signal fontChosen(string family)

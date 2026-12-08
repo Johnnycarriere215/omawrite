@@ -33,6 +33,7 @@ Dialog {
         { key: "Ctrl+I", desc: qsTr("Italic") },
         { key: "Ctrl+Shift+X", desc: qsTr("Strikethrough") },
         { key: "Ctrl+K", desc: qsTr("Link") },
+        { key: "Ctrl+Shift+I", desc: qsTr("Insert Image (or paste / drop one)") },
         { key: "Ctrl+Shift+C", desc: qsTr("Copy as HTML") },
         { key: "Ctrl+= / Ctrl++", desc: qsTr("Increase Text Size") },
         { key: "Ctrl+-", desc: qsTr("Decrease Text Size") },
@@ -61,8 +62,8 @@ Dialog {
     }
 
     background: Rectangle {
-        color: root.darkMode ? "#181818" : "#fbfbfb"
-        border.color: root.darkMode ? "#343434" : "#d8d8d8"
+        color: "#081012"
+        border.color: "#163A37"
         border.width: 1
         radius: 0
     }

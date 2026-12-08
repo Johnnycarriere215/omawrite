@@ -67,12 +67,12 @@ Button {
             ? (control.down ? Qt.darker(control.activeColor, 1.15)
                             : control.hovered ? Qt.lighter(control.activeColor, 1.1) : control.activeColor)
             : control.down
-                ? (control.darkMode ? "#2a2a2a" : "#dedede")
+                ? "#081012"
                 : control.hovered
-                    ? (control.darkMode ? "#242424" : "#eeeeee")
-                    : (control.darkMode ? "#202020" : "#f6f6f6")
+                    ? "#122427"
+                    : "#0D1A1C"
         border.color: control.activeFocus
-            ? (control.darkMode ? "#eeeeee" : "#222324")
+            ? control.activeColor
             : control.primary
                 ? Qt.darker(control.activeColor, 1.1)
                 : (control.darkMode ? "#424242" : "#c8c8c8")
