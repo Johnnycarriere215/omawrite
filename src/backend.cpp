@@ -1,6 +1,10 @@
 #include "backend.h"
 
+#include <QAbstractTextDocumentLayout>
 #include <QClipboard>
+#include <QDateTime>
+#include <QImage>
+#include <QImageReader>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QColor>
 #include <QCoreApplication>
@@ -121,6 +125,10 @@ QString Backend::normalizedLinkUrl(const QString &clipboardText) {
 }
 
 Backend::Backend(QObject *parent) : QObject(parent) {
+    m_imagesTimer.setSingleShot(true);
+    m_imagesTimer.setInterval(0);
+    connect(&m_imagesTimer, &QTimer::timeout, this, &Backend::refreshImages);
+
     // A settings file truncated by a crash reads back as an empty value, and
     // both that and a NaN would clamp to the smallest size rather than fall
     // back to the default.
@@ -342,6 +350,14 @@ void Backend::attachDocument(QObject *textDocument) {
     m_highlighter->setTheme(m_darkMode, m_themeBackground, m_themeForeground, m_themeAccent,
                             m_themeCodeBackground);
     m_highlighter->setCaret(m_caretPosition);
+    updateImageContext();
+    if (QAbstractTextDocumentLayout *layout = m_document->documentLayout()) {
+        connect(layout, &QAbstractTextDocumentLayout::documentSizeChanged, this, [this]() {
+            updateImageContext();
+            scheduleImages();
+        });
+        connect(layout, &QAbstractTextDocumentLayout::update, this, &Backend::scheduleImages);
+    }
 
     connect(m_document, &QTextDocument::contentsChange, this,
             [this](int position, int, int charsAdded) {
@@ -880,6 +896,7 @@ void Backend::setFileUrl(const QUrl &url) {
     m_fileUrl = url;
     emit fileUrlChanged();
     emit savedFilesChanged();
+    updateImageContext();
 }
 
 void Backend::setModified(bool modified) {
@@ -1429,4 +1446,120 @@ void Backend::reapplyTypographyToChange() {
     cursor.mergeBlockFormat(lineHeightFormat());
     cursor.endEditBlock();
     m_formattingTypography = false;
+}
+
+// ---- Images -----------------------------------------------------------------
+
+QString Backend::imageBaseDir() const {
+    return m_fileUrl.isLocalFile() ? QFileInfo(m_fileUrl.toLocalFile()).absolutePath() : QString();
+}
+
+void Backend::updateImageContext() {
+    if (!m_highlighter || !m_document)
+        return;
+    const qreal textWidth = m_document->textWidth();
+    const qreal width = textWidth > 0 ? textWidth - 2 * m_document->documentMargin() : 640;
+    m_highlighter->setImageContext(imageBaseDir(), width);
+}
+
+void Backend::scheduleImages() {
+    if (!m_imagesTimer.isActive())
+        m_imagesTimer.start();
+}
+
+void Backend::refreshImages() {
+    QVariantList images;
+    QAbstractTextDocumentLayout *layout = m_document ? m_document->documentLayout() : nullptr;
+    if (layout) {
+        for (QTextBlock block = m_document->begin(); block.isValid(); block = block.next()) {
+            auto *data = dynamic_cast<ImageBlockData *>(block.userData());
+            if (!data)
+                continue;
+            const QRectF rect = layout->blockBoundingRect(block);
+            QVariantMap image;
+            image.insert(QStringLiteral("source"), QUrl::fromLocalFile(data->path));
+            image.insert(QStringLiteral("x"), rect.x());
+            image.insert(QStringLiteral("y"), rect.y());
+            image.insert(QStringLiteral("rowHeight"), rect.height());
+            image.insert(QStringLiteral("width"), data->size.width());
+            image.insert(QStringLiteral("height"), data->size.height());
+            images.append(image);
+        }
+    }
+    if (images == m_images)
+        return;
+    m_images = images;
+    emit imagesChanged();
+}
+
+bool Backend::isImageFile(const QUrl &url) const {
+    if (!url.isLocalFile())
+        return false;
+    const QByteArray format = QImageReader::imageFormat(url.toLocalFile());
+    return !format.isEmpty();
+}
+
+static QString imageMarkdown(const QString &destination) {
+    const bool needsBrackets = destination.contains(QLatin1Char(' '))
+        || destination.contains(QLatin1Char('(')) || destination.contains(QLatin1Char(')'));
+    return QStringLiteral("![](%1)").arg(needsBrackets ? QLatin1Char('<') + destination + QLatin1Char('>')
+                                                       : destination);
+}
+
+QString Backend::imageMarkdownForFile(const QUrl &url) const {
+    if (!url.isLocalFile())
+        return QString();
+    const QString path = QFileInfo(url.toLocalFile()).absoluteFilePath();
+    const QString base = imageBaseDir();
+    if (!base.isEmpty()) {
+        const QString relative = QDir(base).relativeFilePath(path);
+        if (!relative.startsWith(QLatin1String("..")))
+            return imageMarkdown(relative);
+    }
+    return imageMarkdown(path);
+}
+
+QString Backend::pasteImageMarkdown() {
+    const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
+    if (!mime)
+        return QString();
+
+    // Image files copied in a file manager.
+    if (mime->hasUrls()) {
+        QStringList lines;
+        for (const QUrl &url : mime->urls()) {
+            if (isImageFile(url))
+                lines << imageMarkdownForFile(url);
+        }
+        if (!lines.isEmpty())
+            return lines.join(QLatin1Char('\n'));
+    }
+    if (!mime->hasImage() || (mime->hasText() && !mime->text().trimmed().isEmpty()))
+        return QString();
+    const QImage image = qvariant_cast<QImage>(mime->imageData());
+    if (image.isNull())
+        return QString();
+
+    const QString base = imageBaseDir();
+    const QString folder = !base.isEmpty()
+        ? QDir(base).filePath(QStringLiteral("images"))
+        : QDir(QStandardPaths::writableLocation(QStandardPaths::PicturesLocation))
+              .filePath(QStringLiteral("Omawrite"));
+    if (!QDir().mkpath(folder)) {
+        setStatus(QStringLiteral("Could not create %1 for the pasted image.").arg(folder));
+        return QString();
+    }
+    const QString stem = m_fileUrl.isLocalFile() ? QFileInfo(m_fileUrl.toLocalFile()).completeBaseName()
+                                                 : QStringLiteral("pasted");
+    QString path = QDir(folder).filePath(QStringLiteral("%1-%2.png")
+        .arg(stem, QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))));
+    for (int i = 2; QFileInfo::exists(path); ++i)
+        path = QDir(folder).filePath(QStringLiteral("%1-%2-%3.png")
+            .arg(stem, QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")))
+            .arg(i));
+    if (!image.save(path, "PNG")) {
+        setStatus(QStringLiteral("Could not save the pasted image."));
+        return QString();
+    }
+    return imageMarkdownForFile(QUrl::fromLocalFile(path));
 }

@@ -51,6 +51,25 @@ class OmawriteTest : public QObject {
     Q_OBJECT
 
 private slots:
+    void imageLinesAreRecognized() {
+        QCOMPARE(MarkdownHighlighter::imageDestination(QStringLiteral("![cell](images/cell.png)")),
+                 QStringLiteral("images/cell.png"));
+        QCOMPARE(MarkdownHighlighter::imageDestination(QStringLiteral("  ![](<my pics/a b.png>)  ")),
+                 QStringLiteral("my pics/a b.png"));
+        QCOMPARE(MarkdownHighlighter::imageDestination(QStringLiteral("![x](a%20b.jpg \"title\")")),
+                 QStringLiteral("a b.jpg"));
+        // Only a line that is just an image becomes a picture.
+        QVERIFY(MarkdownHighlighter::imageDestination(QStringLiteral("see ![x](a.png) here")).isEmpty());
+        QVERIFY(MarkdownHighlighter::imageDestination(QStringLiteral("[x](a.png)")).isEmpty());
+
+        QCOMPARE(MarkdownHighlighter::resolveImagePath(QStringLiteral("img/a.png"), QStringLiteral("/notes")),
+                 QStringLiteral("/notes/img/a.png"));
+        QCOMPARE(MarkdownHighlighter::resolveImagePath(QStringLiteral("/abs/a.png"), QStringLiteral("/notes")),
+                 QStringLiteral("/abs/a.png"));
+        QVERIFY(MarkdownHighlighter::resolveImagePath(QStringLiteral("https://x.org/a.png"), QStringLiteral("/n")).isEmpty());
+        QVERIFY(MarkdownHighlighter::resolveImagePath(QStringLiteral("a.png"), QString()).isEmpty());
+    }
+
     void initTestCase() {
         QCoreApplication::setApplicationVersion(QStringLiteral("1.2.3-test"));
         QStandardPaths::setTestModeEnabled(true);

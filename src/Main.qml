@@ -224,6 +224,12 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+Shift+I"
+        context: Qt.WindowShortcut
+        onActivated: imageFileDialog.open()
+    }
+
+    Shortcut {
         sequences: ["Ctrl+?", "Ctrl+/", "F1"]
         onActivated: shortcutsDialog.open()
     }
@@ -339,6 +345,18 @@ ApplicationWindow {
         fileMode: Dialogs.FileDialog.OpenFile
         nameFilters: ["Markdown files (*.md *.markdown)", "All files (*)"]
         onAccepted: win.requestOpen(selectedFile)
+    }
+
+    Dialogs.FileDialog {
+        id: imageFileDialog
+        title: "Insert Image"
+        fileMode: Dialogs.FileDialog.OpenFile
+        nameFilters: ["Images (*.png *.jpg *.jpeg *.gif *.webp *.svg *.bmp)", "All files (*)"]
+        onAccepted: {
+            var markdown = backend.imageMarkdownForFile(selectedFile);
+            if (markdown.length > 0)
+                editor.insertImageMarkdown(markdown);
+        }
     }
 
     Dialogs.FileDialog {
@@ -887,6 +905,14 @@ ApplicationWindow {
                     return true;
                 }
 
+                // Puts an image line on its own line, so it shows as a picture.
+                function insertImageMarkdown(markdown) {
+                    forceActiveFocus();
+                    var start = selectionStart;
+                    var before = start > 0 ? text.charAt(start - 1) : "\n";
+                    replaceSelectionWith((before === "\n" ? "" : "\n") + markdown + "\n");
+                }
+
                 function pasteClipboardAsPlainText() {
                     var pastedText = backend.clipboardText();
                     if (pastedText.length > 0)
@@ -972,7 +998,10 @@ ApplicationWindow {
                         && (event.modifiers & Qt.ShiftModifier)
                         && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier));
                     if (pasteKey || shiftInsert) {
-                        if (!pasteClipboardUrlAsMarkdownLink())
+                        var imageMarkdown = backend.pasteImageMarkdown();
+                        if (imageMarkdown.length > 0)
+                            insertImageMarkdown(imageMarkdown);
+                        else if (!pasteClipboardUrlAsMarkdownLink())
                             pasteClipboardAsPlainText();
                         event.accepted = true;
                         return;
@@ -1085,6 +1114,48 @@ ApplicationWindow {
                         elide: Text.ElideMiddle
                     }
                     width: Math.min(implicitWidth, win.width - 32)
+                }
+
+                // Pictures for lines that are just "![alt](path)"; the line
+                // itself is hidden and made tall enough to hold them.
+                Repeater {
+                    model: backend.images
+                    delegate: Image {
+                        objectName: "editorImage"
+                        x: modelData.x
+                        y: modelData.y + Math.max(0, (modelData.rowHeight - modelData.height) / 2)
+                        width: modelData.width
+                        height: modelData.height
+                        source: modelData.source
+                        sourceSize.width: Math.ceil(modelData.width * Screen.devicePixelRatio)
+                        fillMode: Image.PreserveAspectFit
+                        asynchronous: true
+                        smooth: true
+                        mipmap: true
+                    }
+                }
+
+                // Drop image files to add them at that spot.
+                DropArea {
+                    anchors.fill: parent
+                    onEntered: function(drag) {
+                        var ok = false;
+                        for (var i = 0; i < drag.urls.length; i++)
+                            ok = ok || backend.isImageFile(drag.urls[i]);
+                        drag.accepted = ok;
+                    }
+                    onDropped: function(drop) {
+                        var lines = [];
+                        for (var i = 0; i < drop.urls.length; i++) {
+                            if (backend.isImageFile(drop.urls[i]))
+                                lines.push(backend.imageMarkdownForFile(drop.urls[i]));
+                        }
+                        if (lines.length === 0)
+                            return;
+                        editor.cursorPosition = editor.positionAt(drop.x, drop.y);
+                        editor.insertImageMarkdown(lines.join("\n"));
+                        drop.accept(Qt.CopyAction);
+                    }
                 }
 
                 Component.onCompleted: {

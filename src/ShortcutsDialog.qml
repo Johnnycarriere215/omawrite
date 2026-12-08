@@ -32,6 +32,7 @@ Dialog {
         { key: "Ctrl+I", desc: "Italic" },
         { key: "Ctrl+Shift+X", desc: "Strikethrough" },
         { key: "Ctrl+K", desc: "Link" },
+        { key: "Ctrl+Shift+I", desc: "Insert Image (or paste / drop one)" },
         { key: "Ctrl+Shift+C", desc: "Copy as HTML" },
         { key: "Ctrl+= / Ctrl++", desc: "Increase Text Size" },
         { key: "Ctrl+-", desc: "Decrease Text Size" },

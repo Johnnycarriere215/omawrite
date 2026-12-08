@@ -35,6 +35,9 @@ class Backend : public QObject {
     Q_PROPERTY(QString editorFont READ editorFont WRITE setEditorFont NOTIFY editorFontChanged)
     Q_PROPERTY(QStringList availableFonts READ availableFonts CONSTANT)
     Q_PROPERTY(QVariantList savedFiles READ savedFiles NOTIFY savedFilesChanged)
+    // Pictures to draw over lines that are just "![alt](path)": source, x, y,
+    // width, height and rowHeight, in the editor's coordinates.
+    Q_PROPERTY(QVariantList images READ images NOTIFY imagesChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -63,6 +66,7 @@ public:
     void setEditorFont(const QString &family);
     QStringList availableFonts() const;
     QVariantList savedFiles() const;
+    QVariantList images() const { return m_images; }
     static QString defaultEditorFont();
     static QStringList selectableFontFamilies(const QStringList &families);
     static int countWords(const QString &text);
@@ -102,6 +106,13 @@ public:
     Q_INVOKABLE QVariantMap windowGeometry() const;
     Q_INVOKABLE void saveWindowGeometry(int x, int y, int width, int height, bool maximized);
     Q_INVOKABLE void documentFontChanged();
+    // Saves a pasted picture next to the note (in an "images" folder) and
+    // returns the Markdown for it, or an empty string when the clipboard holds
+    // no picture or holds text as well.
+    Q_INVOKABLE QString pasteImageMarkdown();
+    // Markdown for an image file, relative to the note's folder when it can be.
+    Q_INVOKABLE QString imageMarkdownForFile(const QUrl &url) const;
+    Q_INVOKABLE bool isImageFile(const QUrl &url) const;
 
 signals:
     void fileUrlChanged();
@@ -113,6 +124,7 @@ signals:
     void themeColorsChanged();
     void editorFontChanged();
     void savedFilesChanged();
+    void imagesChanged();
     void saveFailed();
     void openDialogRequested();
     void saveDialogRequested(const QUrl &suggestedUrl);
@@ -154,6 +166,10 @@ private:
     void watchOmarchyTheme();
     void loadSavedFiles();
     void rememberSavedFile(const QUrl &url);
+    QString imageBaseDir() const;
+    void updateImageContext();
+    void scheduleImages();
+    void refreshImages();
 
     QUrl m_fileUrl;
     bool m_modified = false;
@@ -200,6 +216,8 @@ private:
     QString m_themeSelectionForeground;
     QString m_editorFont;
     QStringList m_savedFiles;
+    QVariantList m_images;
+    QTimer m_imagesTimer;
     QFileSystemWatcher m_themeWatcher;
     QTimer m_themeReloadTimer;
 };
