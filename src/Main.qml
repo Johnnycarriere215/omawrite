@@ -749,9 +749,37 @@ ApplicationWindow {
                 // the compositor delivers the fractional scale after the
                 // first frame). Fall back to Qt's scalable renderer there.
                 renderType: Screen.devicePixelRatio % 1 === 0 ? TextEdit.NativeRendering : TextEdit.QtRendering
-                cursorDelegate: Rectangle {
-                    width: 1
-                    color: backend.themeAccent
+                // The caret is kept at least a full line tall: beside a live
+                // preview's hidden marker (set in 1pt type) the TextEdit hands
+                // the delegate that marker's tiny height, and a caret that
+                // short reads as gone. It pulses softly but never fades out,
+                // and holds solid while the writer is typing.
+                cursorDelegate: Item {
+                    id: caret
+                    width: 2
+                    Rectangle {
+                        id: caretBar
+                        width: 2
+                        radius: 1
+                        height: Math.max(caret.height, writerFontMetrics.height)
+                        anchors.bottom: parent.bottom
+                        color: backend.themeAccent
+                        SequentialAnimation on opacity {
+                            id: caretPulse
+                            running: caret.visible
+                            loops: Animation.Infinite
+                            PauseAnimation { duration: 500 }
+                            NumberAnimation { to: 0.35; duration: 650; easing.type: Easing.InOutSine }
+                            NumberAnimation { to: 1.0; duration: 650; easing.type: Easing.InOutSine }
+                        }
+                    }
+                    Connections {
+                        target: editor
+                        function onCursorPositionChanged() {
+                            caretBar.opacity = 1.0;
+                            caretPulse.restart();
+                        }
+                    }
                 }
                 onCursorRectangleChanged: editorFlick.ensureCursorVisible()
                 onCursorPositionChanged: backend.setCaretPosition(cursorPosition)
