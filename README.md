@@ -27,6 +27,7 @@ Install via the Omarchy Package Repository via the `omawrite` package. It's inst
 - `Ctrl+F` searches the document. Use `Enter` or `Ctrl+G` for the next match and `Shift+Enter` for the previous match.
 - `Ctrl+H` opens find and replace.
 - `Ctrl+B`, `Ctrl+I`, and `Ctrl+Shift+X` toggle bold, italic, and strikethrough Markdown. `Ctrl+K` inserts a link.
+- `Ctrl+Shift+I` inserts an image through the portal picker. You can also paste or drop one.
 - `Ctrl+=` and `Ctrl+-` change the text size, `Ctrl+0` returns to the default.
   `Ctrl+scroll` does the same.
 - `Ctrl+Shift+C` copies the rendered document as HTML, with plain text as a fallback.
@@ -40,6 +41,27 @@ name for you. Unsaved drafts are recovered after an abnormal exit. Omawrite also
 watches open files and warns before an external change can replace local work;
 auto-save pauses until you reload, keep your version, or save. A recovered draft
 is never auto-saved over its file — save it to keep it.
+
+## Live preview and images
+
+Markdown is styled as you write. Markers such as `**`, `_`, and `#` are hidden
+so the text reads cleanly, and they reappear when the caret moves into them so
+you can still edit them. The caret stays a full line tall beside hidden markers
+and pulses softly, holding solid while you type.
+
+Images show inline, right in the document. Add one with `Ctrl+Shift+I`, by
+pasting an image, or by dragging an image file into the window. Pasted images
+are saved as PNG files in an `images/` folder next to the note (or in
+`~/Pictures/Omawrite` for an untitled draft), and Omawrite writes the Markdown
+link for you. Images inside the note's folder are linked with a relative path,
+so the folder stays portable. Put the caret on an image's line to edit its link.
+
+The sidebar lists recently saved files, so you can jump back to a note with one click.
+
+On Linux, Omawrite follows the current Omarchy theme
+(`~/.local/state/omarchy/current/theme/colors.toml`) and updates when the theme changes.
+
+## Settings
 
 The font button in the footer picks the writing font from any installed text font,
 and Omawrite remembers the choice. IBM Plex Mono is the default.
