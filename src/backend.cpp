@@ -1672,6 +1672,29 @@ QString Backend::imageMarkdownForFile(const QUrl &url) const {
     return imageMarkdown(path);
 }
 
+QString Backend::imageMarkdownForText(const QString &text) const {
+    QStringList lines;
+    for (const QString &line : text.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        QString entry = line.trimmed();
+        if (entry.isEmpty())
+            continue;
+        if (entry.size() > 1 && (entry.front() == QLatin1Char('\'') || entry.front() == QLatin1Char('"'))
+                && entry.back() == entry.front())
+            entry = entry.mid(1, entry.size() - 2);
+        QUrl url;
+        if (entry.startsWith(QLatin1String("file:")))
+            url = QUrl(entry);
+        else if (entry.startsWith(QLatin1String("~/")))
+            url = QUrl::fromLocalFile(QDir::home().filePath(entry.mid(2)));
+        else if (QDir::isAbsolutePath(entry))
+            url = QUrl::fromLocalFile(entry);
+        if (!url.isLocalFile() || !QFileInfo(url.toLocalFile()).isFile() || !isImageFile(url))
+            return QString();
+        lines << imageMarkdownForFile(url);
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
 QString Backend::pasteImageMarkdown() {
     const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
     if (!mime)
@@ -1686,6 +1709,12 @@ QString Backend::pasteImageMarkdown() {
         }
         if (!lines.isEmpty())
             return lines.join(QLatin1Char('\n'));
+    }
+    // Image files copied as their paths.
+    if (mime->hasText()) {
+        const QString fromText = imageMarkdownForText(mime->text());
+        if (!fromText.isEmpty())
+            return fromText;
     }
     if (!mime->hasImage() || (mime->hasText() && !mime->text().trimmed().isEmpty()))
         return QString();

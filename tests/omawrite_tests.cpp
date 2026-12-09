@@ -17,6 +17,7 @@
 #include <QQuickTextDocument>
 #include <QStandardPaths>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QMimeData>
 #include <private/qguiapplication_p.h>
 #include <qpa/qplatformtheme.h>
@@ -118,6 +119,17 @@ public:
 
 private:
     QPlatformTheme *m_base;
+};
+
+// Records file: URLs the app asks the desktop to open, instead of opening them.
+class OpenedFiles : public QObject {
+    Q_OBJECT
+public:
+    OpenedFiles() { QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "open"); }
+    ~OpenedFiles() override { QDesktopServices::unsetUrlHandler(QStringLiteral("file")); }
+    QList<QUrl> urls;
+public slots:
+    void open(const QUrl &url) { urls << url; }
 };
 
 // Counts QML "Binding loop detected" warnings while it is alive, forwarding
@@ -1163,6 +1175,185 @@ private slots:
         QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
         QVERIFY(!window->property("searchOpen").toBool());
         QMetaObject::invokeMethod(dialog, "close");
+    }
+
+    // The I-beam pointer sits right on the caret a click places, so the
+    // pointer hides until the mouse moves.
+    void hidesThePointerOverTheCaretUntilTheMouseMoves() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+        editor->setProperty("text", QStringLiteral("Some words to click in\n"));
+
+        QRectF box;
+        QMetaObject::invokeMethod(editor, "positionToRectangle", Q_RETURN_ARG(QRectF, box), Q_ARG(int, 5));
+        const QPoint point = editor->mapToScene(QPointF(box.x(), box.center().y())).toPoint();
+        QTest::mouseMove(window, point - QPoint(20, 0));
+        QTest::mouseMove(window, point);
+        QCOMPARE(window->cursor().shape(), Qt::IBeamCursor);
+
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(editor->property("cursorPosition").toInt(), 5);
+        QTRY_COMPARE(window->cursor().shape(), Qt::BlankCursor);
+        QTest::keyClick(window, 'x');
+        QCOMPARE(window->cursor().shape(), Qt::BlankCursor);
+
+        QTest::mouseMove(window, point + QPoint(10, 0));
+        QTest::mouseMove(window, point + QPoint(20, 0));
+        QTRY_COMPARE(window->cursor().shape(), Qt::IBeamCursor);
+
+        // A click that leaves the caret where it was hides the pointer too,
+        // and so does moving the caret with the keys.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point + QPoint(20, 0));
+        QTRY_COMPARE(window->cursor().shape(), Qt::BlankCursor);
+        QTest::mouseMove(window, point + QPoint(30, 0));
+        QTest::mouseMove(window, point + QPoint(40, 0));
+        QTRY_COMPARE(window->cursor().shape(), Qt::IBeamCursor);
+        QTest::keyClick(window, Qt::Key_Left);
+        QTRY_COMPARE(window->cursor().shape(), Qt::BlankCursor);
+    }
+
+    // An image added as a plain-text path, by paste or drop, becomes an image
+    // line, and shows as the picture once the caret is off it.
+    void addsImagesGivenAsPathsAndShowsThem() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString imagePath = directory.filePath(QStringLiteral("a picture.png"));
+        QImage picture(40, 30, QImage::Format_RGB32);
+        picture.fill(Qt::red);
+        QVERIFY(picture.save(imagePath));
+        const QString imageLine = QStringLiteral("![](<%1>)").arg(imagePath);
+
+        Backend backend;
+        QCOMPARE(backend.imageMarkdownForText(imagePath + QLatin1Char('\n')), imageLine);
+        QCOMPARE(backend.imageMarkdownForText(QLatin1Char('\'') + imagePath + QLatin1Char('\'')), imageLine);
+        QCOMPARE(backend.imageMarkdownForText(QUrl::fromLocalFile(imagePath).toString()), imageLine);
+        QCOMPARE(backend.imageMarkdownForText(imagePath + QStringLiteral("\nnot a path")), QString());
+        QCOMPARE(backend.imageMarkdownForText(directory.path()), QString());
+
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+
+        QMetaObject::invokeMethod(editor, "forceActiveFocus");
+        editor->setProperty("text", QStringLiteral("Before\n\nAfter\n"));
+        editor->setProperty("cursorPosition", 7);
+        auto *pasted = new QMimeData;
+        pasted->setText(imagePath + QLatin1Char('\n'));
+        QGuiApplication::clipboard()->setMimeData(pasted);
+        QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
+        QCOMPARE(editor->property("text").toString(),
+                 QStringLiteral("Before\n%1\n\nAfter\n").arg(imageLine));
+        QTRY_COMPARE(backend.property("images").toList().size(), 1);
+
+        editor->setProperty("text", QStringLiteral("One\n\nTwo\n"));
+        QTRY_COMPARE(backend.property("images").toList().size(), 0);
+        QMimeData dragged;
+        dragged.setText(QUrl::fromLocalFile(imagePath).toString());
+        const QPoint at = editor->mapToScene(QPointF(4, 4)).toPoint();
+        QDragEnterEvent enter(at, Qt::CopyAction, &dragged, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(window, &enter);
+        QDropEvent drop(QPointF(at), Qt::CopyAction, &dragged, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(window, &drop);
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("%1\nOne\n\nTwo\n").arg(imageLine));
+        QTRY_COMPARE(backend.property("images").toList().size(), 1);
+    }
+
+    // Clicking a picture opens it in the default viewer and leaves the caret,
+    // and so the picture, where they were.
+    void opensAPictureWhenItIsClicked() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString imagePath = directory.filePath(QStringLiteral("picture.png"));
+        QImage picture(120, 80, QImage::Format_RGB32);
+        picture.fill(Qt::blue);
+        QVERIFY(picture.save(imagePath));
+
+        OpenedFiles opened;
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> object(component.create());
+        auto *window = qobject_cast<QQuickWindow *>(object.data());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        QVERIFY(editor);
+        editor->setProperty("text", QStringLiteral("Intro\n\n![](%1)\n\nOutro\n").arg(imagePath));
+        editor->setProperty("cursorPosition", 0);
+        QTRY_COMPARE(backend.property("images").toList().size(), 1);
+
+        QQuickItem *image = nullptr;
+        QTRY_VERIFY((image = [&]() -> QQuickItem * {
+            for (QQuickItem *child : editor->childItems())
+                if (child->objectName() == QLatin1String("editorImage") && child->width() > 0)
+                    return child;
+            return nullptr;
+        }()));
+        const QPoint center = image->mapToScene(QPointF(image->width() / 2, image->height() / 2)).toPoint();
+        QTest::mouseMove(window, center);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+        QTRY_COMPARE(opened.urls, QList<QUrl>{QUrl::fromLocalFile(imagePath)});
+        QCOMPARE(editor->property("cursorPosition").toInt(), 0);
+        QTest::qWait(50);
+        QCOMPARE(backend.property("images").toList().size(), 1);
+
+        // Text beside the picture still takes the caret.
+        QRectF box;
+        QMetaObject::invokeMethod(editor, "positionToRectangle", Q_RETURN_ARG(QRectF, box), Q_ARG(int, 3));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          editor->mapToScene(QPointF(box.x(), box.center().y())).toPoint());
+        QCOMPARE(editor->property("cursorPosition").toInt(), 3);
+        QCOMPARE(opened.urls.size(), 1);
+    }
+
+    // A heading's "# " hides again once the caret leaves its line.
+    void hidesHeadingMarkersWhenTheCaretLeaves() {
+        QTextDocument document;
+        document.setPlainText(QStringLiteral("# Title\n\nBody text\n"));
+        MarkdownHighlighter highlighter(&document);
+        highlighter.setTheme(true, QStringLiteral("#101010"), QStringLiteral("#eeeeee"),
+                             QStringLiteral("#5584aa"), QString());
+        const auto markerHidden = [&]() {
+            const QTextLayout *layout = document.firstBlock().layout();
+            for (const QTextLayout::FormatRange &range : layout->formats())
+                if (range.start == 0)
+                    return range.format.fontPointSize() == 1.0;
+            return false;
+        };
+        highlighter.setCaret(2);
+        QVERIFY(!markerHidden());
+        highlighter.setCaret(12);
+        QVERIFY(markerHidden());
+        highlighter.setCaret(0);
+        QVERIFY(!markerHidden());
     }
 
     void togglesTheFontPickerFromItsButton() {

@@ -147,14 +147,26 @@ void MarkdownHighlighter::setCaret(int position) {
         });
     };
 
+    // A heading's "# " and an image line's picture show by whether the caret
+    // is anywhere on the line, so they change whenever it enters or leaves.
+    const auto showsByLine = [](const QTextBlock &block) {
+        if (!block.isValid() || block.userState() >= InsideFence
+                || block.previous().userState() >= InsideFence)
+            return false;
+        static const QRegularExpression headingRe(QStringLiteral("^#{1,6}\\s"));
+        const QString text = block.text();
+        return headingRe.match(text).hasMatch() || !imageDestination(text).isEmpty();
+    };
+
     // Only the lines the caret left and entered can show different markers,
-    // and only when the caret enters, leaves, or crosses an inline markup span.
+    // and only when the caret enters or leaves a heading or image line, or
+    // enters, leaves, or crosses an inline markup span.
     const QTextBlock entered = m_caret.block();
     const int newOffset = m_caret.positionInBlock();
     if (left != entered) {
-        if (touchesMarkup(left, oldOffset))
+        if (showsByLine(left) || touchesMarkup(left, oldOffset))
             rehighlightBlock(left);
-        if (touchesMarkup(entered, newOffset))
+        if (showsByLine(entered) || touchesMarkup(entered, newOffset))
             rehighlightBlock(entered);
         return;
     }

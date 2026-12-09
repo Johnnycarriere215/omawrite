@@ -121,6 +121,10 @@ public:
     Q_INVOKABLE QString pasteImageMarkdown();
     // Markdown for an image file, relative to the note's folder when it can be.
     Q_INVOKABLE QString imageMarkdownForFile(const QUrl &url) const;
+    // Markdown for text that is nothing but image files, one per line, given
+    // as paths or file:// URLs (how some file managers copy and drag files);
+    // an empty string for any other text.
+    Q_INVOKABLE QString imageMarkdownForText(const QString &text) const;
     Q_INVOKABLE bool isImageFile(const QUrl &url) const;
     // Where the image picker starts: the note's folder, or home.
     Q_INVOKABLE QString imageFolder() const { return imageBaseDir(); }

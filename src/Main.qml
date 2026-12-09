@@ -782,7 +782,26 @@ ApplicationWindow {
                     }
                 }
                 onCursorRectangleChanged: editorFlick.ensureCursorVisible()
-                onCursorPositionChanged: backend.setCaretPosition(cursorPosition)
+                onCursorPositionChanged: {
+                    backend.setCaretPosition(cursorPosition);
+                    if (activeFocus)
+                        hidePointer();
+                }
+
+                // The I-beam pointer's hotspot is exactly where a click puts
+                // the caret, and the pointer is drawn over it, so the caret can
+                // vanish under the pointer. Hide the pointer when the caret is
+                // placed or moved, until the mouse itself moves.
+                property bool pointerHidden: false
+                property point pointerHiddenAt
+                function hidePointer() {
+                    pointerHidden = true;
+                    pointerHiddenAt = Qt.point(-1, -1);
+                }
+                TapHandler {
+                    acceptedButtons: Qt.LeftButton
+                    onTapped: editor.hidePointer()
+                }
                 onFontChanged: backend.documentFontChanged()
 
                 // The document's own characters, where `text` turns non-breaking
@@ -1161,8 +1180,19 @@ ApplicationWindow {
                     anchors.fill: parent
                     acceptedButtons: Qt.NoButton
                     hoverEnabled: true
-                    cursorShape: Qt.IBeamCursor
+                    cursorShape: editor.pointerHidden ? Qt.BlankCursor : Qt.IBeamCursor
                     onPositionChanged: (mouse) => {
+                        // Text scrolling under a still pointer also reports a
+                        // move here; only a real move, in window coordinates,
+                        // brings the pointer back.
+                        if (editor.pointerHidden) {
+                            var at = mapToItem(null, mouse.x, mouse.y);
+                            if (editor.pointerHiddenAt.x < 0)
+                                editor.pointerHiddenAt = at;
+                            else if (Math.abs(at.x - editor.pointerHiddenAt.x)
+                                     + Math.abs(at.y - editor.pointerHiddenAt.y) > 2)
+                                editor.pointerHidden = false;
+                        }
                         editor.linkHoverX = mouse.x;
                         editor.linkHoverY = mouse.y;
                         editor.hoveredLinkUrl = editor.linkUrlUnder(mouse.x, mouse.y);
@@ -1203,6 +1233,18 @@ ApplicationWindow {
                         asynchronous: true
                         smooth: true
                         mipmap: true
+
+                        // Clicking the picture opens it in the default image
+                        // viewer. The tap is taken whole, so the caret stays
+                        // put and the picture doesn't turn back into its text.
+                        HoverHandler {
+                            cursorShape: Qt.PointingHandCursor
+                        }
+                        TapHandler {
+                            acceptedButtons: Qt.LeftButton
+                            gesturePolicy: TapHandler.WithinBounds
+                            onTapped: Qt.openUrlExternally(modelData.source)
+                        }
                     }
                 }
 
@@ -1213,6 +1255,9 @@ ApplicationWindow {
                         var ok = false;
                         for (var i = 0; i < drag.urls.length; i++)
                             ok = ok || backend.isImageFile(drag.urls[i]);
+                        // Some sources drag a file as its path in plain text.
+                        if (!ok && drag.hasText)
+                            ok = backend.imageMarkdownForText(drag.text).length > 0;
                         drag.accepted = ok;
                     }
                     onDropped: function(drop) {
@@ -1220,6 +1265,11 @@ ApplicationWindow {
                         for (var i = 0; i < drop.urls.length; i++) {
                             if (backend.isImageFile(drop.urls[i]))
                                 lines.push(backend.imageMarkdownForFile(drop.urls[i]));
+                        }
+                        if (lines.length === 0 && drop.hasText) {
+                            var fromText = backend.imageMarkdownForText(drop.text);
+                            if (fromText.length > 0)
+                                lines.push(fromText);
                         }
                         if (lines.length === 0)
                             return;

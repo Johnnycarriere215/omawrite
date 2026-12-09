@@ -13,11 +13,13 @@ while keeping the same calm, distraction-free writing feel.
 - **Images in your notes.** Diagrams, screenshots, and photos show right in the
   document instead of as bare links, so notes can carry the visuals that help you
   learn. Paste, drag and drop, or press `Ctrl+Shift+I`; Omawrite saves the file
-  next to your note and writes the Markdown for you.
+  next to your note and writes the Markdown for you. Click a picture to open it
+  full size in your image viewer.
 - **Live preview.** Markdown markers fade away while you write, so a note reads
   like a finished page, and they come back the moment the caret moves into them.
 - **A caret you can always see.** The caret no longer vanishes next to hidden
-  markers. It stays full height and pulses gently, so you never lose your place.
+  markers or under the mouse pointer. It stays full height and pulses gently,
+  so you never lose your place.
 - **A saved-files sidebar.** Recent notes are one click away, without digging
   through the file picker.
 - **Follows your Omarchy theme on Linux.** Switch themes and Omawrite recolours
@@ -69,15 +71,24 @@ is never auto-saved over its file — save it to keep it.
 
 Markdown is styled as you write. Markers such as `**`, `_`, and `#` are hidden
 so the text reads cleanly, and they reappear when the caret moves into them so
-you can still edit them. The caret stays a full line tall beside hidden markers
-and pulses softly, holding solid while you type.
+you can still edit them. A heading's `#` shows only while the caret is on its
+line. The caret stays a full line tall beside hidden markers and pulses softly,
+holding solid while you type. A click puts the caret right under the mouse's
+I-beam pointer, so the pointer hides when you click or move the caret, and comes
+back as soon as you move the mouse.
 
 Images show inline, right in the document. Add one with `Ctrl+Shift+I`, by
-pasting an image, or by dragging an image file into the window. Pasted images
-are saved as PNG files in an `images/` folder next to the note (or in
-`~/Pictures/Omawrite` for an untitled draft), and Omawrite writes the Markdown
-link for you. Images inside the note's folder are linked with a relative path,
-so the folder stays portable. Put the caret on an image's line to edit its link.
+pasting an image, or by dragging an image file into the window. A file copied or
+dragged as its path (`/path/to/picture.png`, or a `file://` URL) counts too, as
+some file managers hand files over that way. Pasted images are saved as PNG
+files in an `images/` folder next to the note (or in `~/Pictures/Omawrite` for
+an untitled draft), and Omawrite writes the Markdown link for you. Images inside
+the note's folder are linked with a relative path, so the folder stays portable.
+A new image shows as the picture as soon as the caret moves off its line.
+
+Click a picture to open it in your default image viewer (`xdg-open`'s choice for
+its file type). To edit an image's link, move the caret onto its line with the
+arrow keys.
 
 With the caret on an image's line, Omawrite shows the link text so you can edit it,
 while the other images in the note stay drawn:
