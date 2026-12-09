@@ -5,10 +5,33 @@ A dead-simple Markdown writing app built with Qt Quick and C++ that automaticall
 <img width="2948" height="3227" alt="screenshot-2026-06-23_15-24-08" src="https://github.com/user-attachments/assets/4e930c0d-edda-4046-b444-a59eff523329" />
 <img width="2948" height="3227" alt="screenshot-2026-06-23_15-23-23" src="https://github.com/user-attachments/assets/8ced7c26-961b-4ded-b263-84403001a951" />
 
+## What this fork adds
+
+This fork builds on Omawrite to make it a better place to study and take notes,
+while keeping the same calm, distraction-free writing feel.
+
+- **Images in your notes.** Diagrams, screenshots, and photos show right in the
+  document instead of as bare links, so notes can carry the visuals that help you
+  learn. Paste, drag and drop, or press `Ctrl+Shift+I`; Omawrite saves the file
+  next to your note and writes the Markdown for you.
+- **Live preview.** Markdown markers fade away while you write, so a note reads
+  like a finished page, and they come back the moment the caret moves into them.
+- **A caret you can always see.** The caret no longer vanishes next to hidden
+  markers. It stays full height and pulses gently, so you never lose your place.
+- **A saved-files sidebar.** Recent notes are one click away, without digging
+  through the file picker.
+- **Follows your Omarchy theme on Linux.** Switch themes and Omawrite recolours
+  itself to match, without a restart.
+
+<img width="1280" height="720" alt="A study note in Omawrite with a water-cycle diagram shown inline" src="docs/screenshots/inline-images.png" />
 
 ## Install
 
 Install via the Omarchy Package Repository via the `omawrite` package. It's installed by default in new installations of Omarchy (from Quattro forward).
+
+That package is the original Omawrite. For this fork, download the Linux build
+from [Releases](https://github.com/Johnnycarriere215/omawrite/releases), or build
+it yourself (see [Build](#build)).
 
 ## Command line
 
@@ -55,6 +78,11 @@ are saved as PNG files in an `images/` folder next to the note (or in
 `~/Pictures/Omawrite` for an untitled draft), and Omawrite writes the Markdown
 link for you. Images inside the note's folder are linked with a relative path,
 so the folder stays portable. Put the caret on an image's line to edit its link.
+
+With the caret on an image's line, Omawrite shows the link text so you can edit it,
+while the other images in the note stay drawn:
+
+<img width="1280" height="720" alt="The caret on an image line shows its Markdown link for editing" src="docs/screenshots/image-link-editing.png" />
 
 The sidebar lists recently saved files, so you can jump back to a note with one click.
 
